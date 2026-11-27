@@ -9,7 +9,7 @@
 | 级别 | 风险 | 状态 | 最终处理 |
 |---|---|---|---|
 | **P0** | 显示器变更后 4K 帧池按次 +190 MB | **已修复并实测** | 尺寸未变时保留现有 WGC session/framePool，不再 `Recreate`；只有尺寸真的变化才完整重建 |
-| **P1** | OCR 模型会话常驻，不随空闲释放 | **已修复并实测卸载** | 30s 周期检查，连续空闲（默认 300s）后卸载 Onnx 引擎；懒加载重建 |
+| **P1** | OCR 模型会话常驻，不随空闲释放 | **已修复并实测卸载** | 30s 周期检查，连续空闲（默认 1800s）后卸载 Onnx 引擎；懒加载重建。2026-11-28 由 300s 放宽到 1800s，见 §3.4 |
 | **P1** | 无感截图编码任务无上限 | **已实现** | 捕获前检查待编码任务数，达到 4 直接拒绝并 Toast；不分配新 CaptureResult |
 | **P2** | 动图录制约 1 GB 有界峰值 | 未改 | 有界峰值，不是按轮泄漏；后续可补低内存提示 |
 | **P2** | HDR 渲染线程卡死时故意不释放 D3D 对象 | 未改 | 安全优先的已知取舍，进程退出回收 |
@@ -69,7 +69,7 @@ WGC 的 4K 帧池缓冲一旦分配，**Dispose session / framePool / D3D device
 
 - `s_idleTimer`：`Initialize()` 成功后启动，30 秒一拍；
 - `s_lastOcrUseTick`：每次 `RecognizeAsync` 进入/结束刷新；
-- 默认空闲阈值 **300 秒**，可用 `TTC_OCR_IDLE_UNLOAD_SECONDS=5..3600` 覆盖；
+- 默认空闲阈值 **1800 秒**（30 分钟），可用 `TTC_OCR_IDLE_UNLOAD_SECONDS=5..3600` 覆盖；
 - `TryReleaseIdleOnnxEngines()`：空闲达标且拿到 `s_ocrGate.Wait(0)` 后，从 `_engines` 移除 `OnnxGpu/OnnxCpu` 并 `Dispose()`，重置 `_gpuBuiltDegraded`，保留 `SelectedEngineType` 与 Windows OCR；下次 OCR 懒加载；
 - `Shutdown()`：停 Timer 并释放 Onnx 会话，`AppServices.Shutdown()` 已接入；
 - `SelectedEngine` / `Engines` / `FindEngine` / `IsEngineAvailable` 加 `s_initLock`；`OnnxOcrEngine.Dispose()` 追加 `_detTensor/_recTensor/_recBatchTensor/_dict = null`。
@@ -84,12 +84,22 @@ WGC 的 4K 帧池缓冲一旦分配，**Dispose session / framePool / D3D device
 02:52:26.791 [OCR] 空闲 30s：已卸载 1 个 Onnx 会话（PP-OCRv6 (DirectML, FP16)）；下次识别懒加载
 ```
 
-进程读数：私有 313.1 MB、GPU Local 85.0 MB，卸载后无崩溃。30 秒是 Timer 的首拍；默认 300 秒阈值下，实际卸载窗口为 300–330 秒。
+进程读数：私有 313.1 MB、GPU Local 85.0 MB，卸载后无崩溃。30 秒是 Timer 的首拍；默认 1800 秒阈值下，实际卸载窗口为 1800–1830 秒。
 
 ### 3.3 未覆盖
 
 - 未在真机上再触发一次 OCR 验证“卸载后懒加载重建”的完整链路；
 - 未验证 GPU→CPU 切换后的双会话卸载场景（代码路径会一并移除两类 Onnx 引擎）。
+
+### 3.4 阈值修订（2026-11-28）
+
+0.3.20 发布后实测发现，300 秒阈值让“隔几分钟用一次 OCR”的场景每次都重付冷启动：
+
+- 真机日志：模型加载 1.4s，加载后首次识别到结果 7.3s；紧接着的第二次识别 3.73s；
+- 同机基准：DirectML 热态 1920×1080 合成图约 1.1s，重新加载后的首次 warmup 约 5.5s；0.3.19 热态约 1.4–1.6s；
+- 结论：识别算法本身没有退化，主要增量是**模型加载 + DirectML 首次推理内核编译**。
+
+因此下个版本把默认阈值改为 **1800 秒**。30 分钟仍能在长时间闲置后回收约 2.3–2.5GB 的 Onnx 会话，但不会把日常使用中的冷启动变成常态；5 分钟仍可通过环境变量在调试时复现。
 
 ## 4. P1：无感截图编码任务上限
 

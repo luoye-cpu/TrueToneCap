@@ -20,14 +20,18 @@ public static class MultiOcrService
     // WGC 修好之后，OCR 成为最大的常驻块：一次 DirectML 识别会把检测/识别两套 session
     // 与张量池一直留到进程退出（历史实测约 +2.3–2.5GB）。这里用"空闲时长"而不是内存阈值
     // 触发卸载：连续 N 分钟没有 OCR 就释放 Onnx 引擎，保留用户选择；下次识别懒加载。
+    // ═══ 2026-11-28 阈值调整：300s → 1800s ═══
+    // DirectML 冷启动不只加载模型：首次推理还要编译内核。同机基准热态约 1.1s，
+    // 重新加载后首次约 5.5s；5 分钟阈值会让"隔几分钟用一次 OCR"的用户每次都重付
+    // 6–7 秒。30 分钟仍能在长时间闲置后回收，又不把日常使用的冷启动成本变成常态。
     private static System.Threading.Timer? s_idleTimer;
     private static long s_lastOcrUseTick = Environment.TickCount64;
     private static readonly TimeSpan s_idleUnloadAfter = ReadIdleUnloadAfter();
 
     private static TimeSpan ReadIdleUnloadAfter()
     {
-        // 默认 5 分钟；调试/现场验证可用 TTC_OCR_IDLE_UNLOAD_SECONDS=10 缩短，不写死进产品逻辑。
-        int seconds = 300;
+        // 默认 30 分钟；调试/现场验证可用 TTC_OCR_IDLE_UNLOAD_SECONDS=10 缩短，不写死进产品逻辑。
+        int seconds = 1800;
         try
         {
             var raw = Environment.GetEnvironmentVariable("TTC_OCR_IDLE_UNLOAD_SECONDS");
