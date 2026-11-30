@@ -61,6 +61,16 @@ WGC 的 4K 帧池缓冲一旦分配，**Dispose session / framePool / D3D device
 - 连续多次真实改分辨率仍可能按次数累积；建议后续在 UI 层对短时间重复的 `WM_DISPLAYCHANGE` 做去抖，并避免把 DPI/色彩配置变更误判成尺寸变化。
 - 本轮的模拟消息不改变实际分辨率，覆盖的是“同尺寸配置通知”这一最常见路径；真实改分辨率路径只做了代码走查，未现场切分辨率。
 
+### 2.5 空闲回收与池复用（2026-11-30 修订）
+
+0.3.20 的空闲回收从「Dispose 会话」改成「只 Pause、保留 4K 帧池」，但回收尾巴上仍执行 `IDXGIDevice3.Trim()`。真机（HDR 3840×2160）空闲 20 秒后，驱动收回帧池背后的分配，WGC 不再投帧；SDR 复用分支又无条件复用已有会话，于是之后每次截图都等满 3 秒抛 `SDR 捕获超时`，进程内无法自愈。修复三件：
+
+- 复用前过存活判据 `WgcPoolPolicy.ShouldRebuildSdrOnReuse`（`closed || (!hasFrame && everHadFrame)`），失帧/已 Closed 的会话淘汰重建；
+- 空闲恢复后的首帧只探测 500ms，失败即重建并重试一次（单屏、多屏拼接、HDR 同口径）；
+- **空闲回收不再 Trim**：保留帧池与把帧池交给驱动回收互斥。Trim 只留在设备/会话真正 Dispose 的路径上。
+
+完整根因、日志与验证见 `docs/reviews/capture/wgc-idle-dead-pool-2026-11-30.md`。
+
 ## 3. P1：OCR 模型会话空闲卸载
 
 ### 3.1 实现

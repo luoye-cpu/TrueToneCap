@@ -21,6 +21,7 @@ using TrueToneCap.Core.ColorManagement;
 using TrueToneCap.Core.Encoding;
 using TrueToneCap.App.Models;
 using TrueToneCap.Core.Logging;   // LogLevel / LogCategory（定义已移到 Core）
+using TrueToneCap.Core.Services;  // WgcPoolPolicy：池复用判据（可单测）
 
 namespace TrueToneCap.App.Services;
 
@@ -375,6 +376,17 @@ public sealed partial class WgcCaptureService : IDisposable
         private volatile bool _idle;     // 空闲暂停后置位：帧回调直接丢帧，不再做 GPU 拷贝/CPU 回读
         internal bool IsIdle => _idle;
 
+        // ═══ 2026-11-30 存活判定（0.3.20 回归修复）═══
+        // 0.3.20 起空闲 20s 只 Pause、保留 4K 帧池；真机发现驱动被 Trim 后帧池会永久不再投帧，
+        // 而"曾经出过帧、现在没帧"与"刚建好、首帧还没到"必须分开：前者是死池，只能淘汰重建。
+        private volatile bool _everHadFrame;   // 本会话是否成功处理过至少一帧
+        private volatile bool _closed;         // WGC 会话已 Closed（显示器休眠/会话被系统终止）
+        private long _resumeTick;              // 非 0 = 刚从空闲恢复，还没见到帧（用短探测窗口）
+        internal bool HasEverHadFrame => _everHadFrame;
+        internal bool IsClosed => _closed;
+        /// <summary>刚从空闲暂停恢复、尚未到帧：首帧等待应走短探测窗口，死池能快速暴露。</summary>
+        internal bool IsAwaitingResumeProbe => Volatile.Read(ref _resumeTick) != 0;
+
         // ═══ 在途回调跟踪：Dispose 时等待正在执行的 FrameArrived 回调完成，避免释放竞态 ═══
         private int _inFlightCallbacks;
         private readonly ManualResetEventSlim _callbacksDrained = new(true); // 无在途回调时为 set
@@ -475,6 +487,11 @@ public sealed partial class WgcCaptureService : IDisposable
                 // 会话
                 _session = _framePool.CreateCaptureSession(_item);
                 _session.IsCursorCaptureEnabled = false;
+                // ═══ 2026-11-30：WGC 项被系统关闭（显示器休眠、HDR 模式切换、会话被系统终止）═══
+                // 不订阅的话，这种会话会以"HasFrame=false"的姿态永远留在池里；SDR 侧原本无条件复用
+                // ⇒ 之后每一次截图都等满 3s 再失败（真机 20:25–20:46 连续 5 次）。
+                // 这里只做标记，真正的淘汰交给 GetOrCreate* 与首帧超时自愈。
+                _item.Closed += OnCaptureItemClosed;
                 // 只有拿到 Borderless 许可才关闭系统黄框；没有许可时保持默认 true，
                 // 避免“设置为 false 但被系统忽略”的静默假成功。
                 if (s_borderlessAllowed)
@@ -494,6 +511,15 @@ public sealed partial class WgcCaptureService : IDisposable
                 LogInfo($"会话启动失败: 0x{_hmonitor:X} {ex.Message}");
                 return false;
             }
+        }
+
+        /// <summary>WGC 捕获项被系统关闭：只标记失效，不在回调线程里做任何释放。</summary>
+        private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)
+        {
+            _closed = true;
+            _hasFrame = false;
+            Volatile.Write(ref _resumeTick, 0);
+            LogInfo($"[Pool] {_hmonitor:X}: WGC 会话已 Closed（{(IsHdr ? "HDR" : "SDR")}）⇒ 下次截图淘汰重建");
         }
 
         /// <summary>
@@ -533,6 +559,7 @@ public sealed partial class WgcCaptureService : IDisposable
             }
             _hasFrame = false;
             _consumerUntil = 0;
+            Volatile.Write(ref _resumeTick, 0);
             TryResetEvent(_firstFrameEvent);
 
             if (PerfMeter.DumpEnabled)
@@ -542,12 +569,16 @@ public sealed partial class WgcCaptureService : IDisposable
         /// <summary>从空闲暂停恢复。帧池保持 4K，不重新分配，也不再触发设备重建。</summary>
         internal bool Resume()
         {
-            if (_disposed) return false;
+            // Closed 的会话恢复不了：让调用方按"淘汰重建"处理，而不是复用一个永远不出帧的池。
+            if (_disposed || _closed) return false;
             if (!_idle) return true;
 
             _hasFrame = false;
             TryResetEvent(_firstFrameEvent);
             _idle = false;
+            // 恢复后还没到帧：首次等待走短探测窗口（见 IsAwaitingResumeProbe），
+            // 死池 500ms 内就能暴露，不必先让用户等满 3 秒。
+            Volatile.Write(ref _resumeTick, Environment.TickCount64);
             if (PerfMeter.DumpEnabled)
                 Log($"[Pool] {_hmonitor:X}: 从空闲暂停恢复 {_width}x{_height}（帧池未重建）");
             return true;
@@ -652,6 +683,9 @@ public sealed partial class WgcCaptureService : IDisposable
                 // GPU 快照每帧都更新（直通编码与"按需回读"都靠它，成本是一次显卡内拷贝）
                 CacheTextureGpuCopy(texture, w, h);
                 lock (_frameLock) { _frameTimestamp = now; }
+                // 到帧即证明这条会话是活的：清掉空闲恢复探测标记，并记下"曾经出过帧"。
+                _everHadFrame = true;
+                Volatile.Write(ref _resumeTick, 0);
 
                 // CPU 回读只在消费者活跃窗口内做；否则这一帧只留在 GPU 快照里
                 bool wantCpu = now < Volatile.Read(ref _consumerUntil);
@@ -1853,7 +1887,19 @@ public sealed partial class WgcCaptureService : IDisposable
     //  会话池管理
     // ═══════════════════════════════════════
 
-    /// <summary>获取或创建指定显示器的持久 SDR 会话。</summary>
+    /// <summary>
+    /// 复用池里的 SDR 会话前是否必须先淘汰重建。
+    /// <para>判据本体在 Core：<see cref="WgcPoolPolicy.ShouldRebuildSdrOnReuse"/>（可单测的真值表）。
+    /// 这里只做转发，避免两处判据不同源。</para>
+    /// <para>2026-11-30 真机回归：0.3.20 的空闲 20s 只 Pause、保留 4K 帧池，接着又对同一个
+    /// D3D 设备调用 <c>IDXGIDevice3.Trim()</c>。驱动把这些帧池缓冲收走后，WGC 不再往该池投帧，
+    /// 而原实现「已存在 ⇒ 无条件 return」把死会话一直留在池里 ⇒ 之后每次截图都等满 3s 抛
+    /// SDR 捕获超时（20:25–20:46 连续 5 次），只能重启进程。</para>
+    /// </summary>
+    internal static bool ShouldRebuildSdrOnReuse(bool hasFrame, bool everHadFrame, bool closed)
+        => WgcPoolPolicy.ShouldRebuildSdrOnReuse(hasFrame, everHadFrame, closed);
+
+    /// <summary>获取或创建指定显示器的持久 SDR 会话（复用前先过 <see cref="ShouldRebuildSdrOnReuse"/>）。</summary>
     private PooledSession GetOrCreateSdrSession(nint hmonitor)
     {
         var key = (hmonitor, false);
@@ -1872,9 +1918,15 @@ public sealed partial class WgcCaptureService : IDisposable
                         stale = existing;
                         _sessionPool.Remove(key);
                     }
+                    else if (ShouldRebuildSdrOnReuse(existing.HasFrame, existing.HasEverHadFrame, existing.IsClosed))
+                    {
+                        LogInfo($"[Pool] 0x{hmonitor:X}: SDR 会话{(existing.IsClosed ? "已 Closed" : "曾出帧但已失帧")} ⇒ 淘汰重建");
+                        stale = existing;
+                        _sessionPool.Remove(key);
+                    }
                     else
                     {
-                        // 会话已存在（无论是否有帧），直接复用
+                        // 会话已存在（新建后首帧还没到 / 已有帧），直接复用
                         return existing;
                     }
                 }
@@ -1899,6 +1951,70 @@ public sealed partial class WgcCaptureService : IDisposable
             RecordPoolLock(LockGetSdr, tLock);
             stale?.Dispose();
         }
+    }
+
+    /// <summary>空闲恢复后的首帧探测窗口。健康池恢复后首帧 3–10ms 到；死池只能靠超时才发现。</summary>
+    private const int ResumeProbeMs = 500;
+
+    /// <summary>首帧等待时长：刚从空闲恢复的会话先用短探测窗口，其余用调用方配置的完整超时。</summary>
+    private static int FirstFrameWaitMs(PooledSession session, int configuredMs)
+        => session.IsAwaitingResumeProbe ? Math.Min(configuredMs, ResumeProbeMs) : configuredMs;
+
+    /// <summary>把一条已失帧的 SDR 会话移出池并释放，再新建一条。</summary>
+    private PooledSession RebuildSdrSession(nint hmonitor, PooledSession dead)
+    {
+        var key = (hmonitor, false);
+        try
+        {
+            lock (_poolLock)
+            {
+                // 只淘汰仍是同一条的那些（并发路径可能已换过）
+                if (_sessionPool.TryGetValue(key, out var current) && ReferenceEquals(current, dead))
+                    _sessionPool.Remove(key);
+            }
+        }
+        catch (Exception ex) { Log($"[WGC] SDR 旧会话出池失败: {ex.Message}"); }
+
+        // 释放移出锁外：Dispose 内含最长 2s 的回调排水
+        try { dead.Dispose(); }
+        catch (Exception ex) { Log($"[WGC] SDR 旧会话释放失败: {ex.Message}"); }
+
+        return GetOrCreateSdrSession(hmonitor);
+    }
+
+    /// <summary>
+    /// 取 SDR 首帧（含自愈）：先按会话状态选等待窗口；一次没到就淘汰重建再按完整超时重试一次。
+    /// <para>为什么必须重试：0.3.20 空闲 Pause 保留下来的 4K 帧池被 Trim 后可能永久不再投帧，
+    /// 而 SDR 是预览/编码的必经路径 —— 不重试就把一次驱动侧失帧放大成"本次进程内所有截图都失败"。</para>
+    /// <para>返回 false 表示重建后仍然没有帧，调用方应报超时；此时池里留的是一条新会话，
+    /// 下一次截图不会继续继承死池。</para>
+    /// </summary>
+    private bool TryGetSdrFirstFrame(nint hmonitor, ref PooledSession session, int timeoutMs,
+                                     bool useReuse, out byte[] pixels)
+    {
+        pixels = null!;
+        byte[]? px = session.HasFrame ? session.GetLatestSdr(useReuse ? _reuseSdr : null) : null;
+        if (px is not null) { pixels = px; return true; }
+
+        if (!session.HasFrame)
+        {
+            int probe = FirstFrameWaitMs(session, timeoutMs);
+            Log($"[WGC] SDR 等待首帧 (timeout={probe}ms)...");
+            if (session.WaitForFirstFrame(probe))
+            {
+                px = session.GetLatestSdr(useReuse ? _reuseSdr : null);
+                if (px is not null) { pixels = px; return true; }
+            }
+        }
+
+        LogInfo($"[WGC] SDR 首帧未到 ⇒ 淘汰会话重建后重试（{timeoutMs}ms）");
+        session = RebuildSdrSession(hmonitor, session);
+        if (session.HasFrame || session.WaitForFirstFrame(timeoutMs))
+        {
+            px = session.GetLatestSdr(useReuse ? _reuseSdr : null);
+            if (px is not null) { pixels = px; return true; }
+        }
+        return false;
     }
 
     /// <summary>
@@ -2178,13 +2294,14 @@ public sealed partial class WgcCaptureService : IDisposable
                     }
                 }
                 finally { RecordPoolLock(LockIdleStop, tLock); }
-                // 有选区窗冻结槽：用户正在用预览，跳过 Trim/GC，等下一轮真正空闲。
+                // 有选区窗冻结槽：用户正在用预览，跳过 GC，等下一轮真正空闲。
                 if (anyHeld) return;
-                // 缩池后再让 DXGI 修剪一次视频内存；不销毁设备、不做熔断。
-                try { TrimGpuAllocations(); }
-                catch (Exception ex) { Log($"[MemoryGuard] DXGI Trim 失败: {ex.Message}"); }
-                // 空闲期把托管堆已死对象也收一次，归还 LOH/数组段；20s 无截图时做，
-                // 不阻塞用户操作，也不再依赖 MainWindow 的堆归还定时器是否恰好触发。
+                // ═══ 2026-11-30（0.3.20 捕获超时回归）═══
+                // 这里**不能**再调 TrimGpuAllocations()：0.3.20 起空闲回收保留 4K 帧池，而 Trim 会让驱动
+                // 收回这些池背后的视频内存，WGC 之后不再往池里投帧（真机：暂停 9 次后开始，一次 Trim 即中招）。
+                // "保留帧池"与"把帧池交给驱动回收"是互斥的，Trim 只应在设备/会话真正 Dispose 时做
+                // （见 DisposeDeviceAndNotify 与 PooledSession.Dispose）。
+                // 托管堆回收与显存无关，保留。
                 try { GC.Collect(2, GCCollectionMode.Aggressive, true, true); }
                 catch (Exception ex) { Log($"[MemoryGuard] 空闲 GC 失败: {ex.Message}"); }
                 // 结算点：一批截图结束时把 _poolLock 的持锁账打成一行（诊断档）。
@@ -2497,22 +2614,12 @@ public sealed partial class WgcCaptureService : IDisposable
             // 2026-11-11 审计 P1：调用方要私有帧时（后台编码长生命周期消费者）不进复用槽，
             // 也不把私有数组记回复用槽 —— 见 WgcCaptureConfig.WantPrivateFrame 的完整说明。
             bool useSdrReuse = !config.WantPrivateFrame;
-            if (sdrSession.HasFrame)
-            {
-                sdrPixels = sdrSession.GetLatestSdr(useSdrReuse ? _reuseSdr : null);
-            }
-            else
-            {
-                Log($"[WGC] SDR 等待首帧 (timeout={config.FrameTimeoutMs}ms)...");
-                if (sdrSession.WaitForFirstFrame(config.FrameTimeoutMs))
-                    sdrPixels = sdrSession.GetLatestSdr(useSdrReuse ? _reuseSdr : null);
-            }
+            // 2026-11-30：首帧等待统一走自愈路径（失帧 ⇒ 淘汰重建 ⇒ 再等一次）
+            if (!TryGetSdrFirstFrame(targetMonitor, ref sdrSession, config.FrameTimeoutMs, useSdrReuse, out sdrPixels))
+                throw new TimeoutException($"SDR 捕获超时（{config.FrameTimeoutMs}ms）。");
             // 记下这次实际用的缓冲：尺寸变了（切分辨率）时 GetLatestSdr 会另分配，
             // 这里跟着更新，下一帧就能继续复用，不会卡在旧尺寸上反复重分配。
             if (useSdrReuse) _reuseSdr = sdrPixels;
-
-            if (sdrPixels is null)
-                throw new TimeoutException($"SDR 捕获超时（{config.FrameTimeoutMs}ms）。");
         }
 
         int w = sdrSession.Width, h = sdrSession.Height;
@@ -2533,8 +2640,21 @@ public sealed partial class WgcCaptureService : IDisposable
             {
                 if (!hdrSession.HasFrame)
                 {
-                    Log($"[WGC] Float16 等待首帧 (timeout={config.FrameTimeoutMs}ms)...");
-                    hdrSession.WaitForFirstFrame(config.FrameTimeoutMs);
+                    int probe = FirstFrameWaitMs(hdrSession, config.FrameTimeoutMs);
+                    Log($"[WGC] Float16 等待首帧 (timeout={probe}ms)...");
+                    if (!hdrSession.WaitForFirstFrame(probe))
+                    {
+                        // ═══ 2026-11-30：空闲恢复后的死池不继承 ═══
+                        // GetOrCreateHdrSession 对"非空闲且无帧"的会话本来就会淘汰重建；这里主动走一次，
+                        // 让 HDR 在本次截图内就恢复，而不是先降级成 SDR、下一张才补回 HDR。
+                        var rebuilt = GetOrCreateHdrSession(targetMonitor);
+                        if (rebuilt is not null && !ReferenceEquals(rebuilt, hdrSession))
+                        {
+                            LogInfo($"[WGC] Float16 首帧未到（探测 {probe}ms）⇒ 会话重建后按完整超时重试");
+                            hdrSession = rebuilt;
+                            hdrSession.WaitForFirstFrame(config.FrameTimeoutMs);
+                        }
+                    }
                 }
                 if (hdrSession.HasFrame)
                 {
@@ -2948,24 +3068,21 @@ public sealed partial class WgcCaptureService : IDisposable
         Parallel.ForEach(displaysArr, display =>
         {
             var session = GetOrCreateSdrSession(display.MonitorHandle);
-            stitchSessions.Add((display.Name, session));
-            if (!session.HasFrame && !session.WaitForFirstFrame(config.FrameTimeoutMs))
+            // 2026-11-30：与单屏同口径的自愈（失帧 ⇒ 淘汰重建 ⇒ 再等一次）。
+            // 多屏路径原来直接跳过重建 ⇒ 一次死池就让该屏在拼接图里永久变黑，且每次截图都白等 3s。
+            if (!TryGetSdrFirstFrame(display.MonitorHandle, ref session, config.FrameTimeoutMs,
+                                     useReuse: false, out var pixels))
             {
+                // 登记实际使用的那条会话（可能已被重建），供返回处聚合降级警告
+                stitchSessions.Add((display.Name, session));
                 // ═══ 2026-11-02（P3-10）：Brief 档可见 ═══
                 // SDR 画布零初始化 ⇒ 这块屏在产物里是纯黑，用户必须能在默认日志档看到原因。
-                LogInfo($"[WGC] 显示器 {display.Name} 首帧超时 ⇒ 拼接图该屏区域为黑（HDR 侧计入放弃条件）");
+                LogInfo($"[WGC] 显示器 {display.Name} 首帧超时/取帧失败（已尝试重建）⇒ 拼接图该屏区域为黑（HDR 侧计入放弃条件）");
                 failedRects.Add((display.X - vx, display.Y - vy, display.Width, display.Height));
                 if (fullHdr is not null) Interlocked.Increment(ref hdrFillFailures);
                 return;
             }
-
-            var pixels = session.GetLatestSdr();
-            if (pixels is null)
-            {
-                failedRects.Add((display.X - vx, display.Y - vy, display.Width, display.Height));
-                if (fullHdr is not null) Interlocked.Increment(ref hdrFillFailures);
-                return;
-            }
+            stitchSessions.Add((display.Name, session));
 
             int dx = display.X - vx;
             int dy = display.Y - vy;

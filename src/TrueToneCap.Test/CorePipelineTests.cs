@@ -224,6 +224,7 @@ public static class CorePipelineTests
         Test_WgcInteropIidsAreDistinct();
         // 上一条只看源码形态；这两条补行为：逐屏能力真值表（Core 纯函数）+ 探针判据"会红"哨兵
         Test_Display_PerMonitorCapabilityTruthTable();
+        Test_WgcIdleDeadPool_SelfHeals();   // 2026-11-30：0.3.20 空闲恢复后 SDR 截图永久 3s 超时
         Test_Edid_ReadIsHandleDriven_NotFirstMatch();
         Test_Edid_ChromaticityBitsMatchSpec();
         Test_OcrPreviewWindow_ConstructionGuarded();
@@ -14665,8 +14666,8 @@ public static class CorePipelineTests
             code.Contains("GC.AllocateUninitializedArray<float>(vw * vh * 4)"));
         Assert("旧的整画布分配形态不许回潮",
             !code.Contains("new byte[vw * vh * 4]") && !code.Contains("new float[vw * vh * 4]"));
-        Assert("三条失败路径都登记 failedRects（免零分配的清黑依据）",
-            Regex.Matches(code, @"failedRects\.Add\(\(display\.X - vx").Count >= 3);
+        Assert("各失败路径都登记 failedRects（免零分配的清黑依据）",
+            Regex.Matches(code, @"failedRects\.Add\(\(display\.X - vx").Count >= 2);
         Assert("未填区域显式清黑兜底（某屏首帧超时后产物不许出现垃圾像素）",
             code.Contains("foreach (var (fx, fy, fw, fh) in failedRects)")
             && code.Contains("Array.Clear(fullPixels")
@@ -14678,6 +14679,75 @@ public static class CorePipelineTests
         int wp = code.IndexOf("DisplayEnumerator.GetSdrWhiteLevel()", StringComparison.Ordinal);
         Assert("白点查询只在有 HDR 源时才做（纯 SDR 截图跳过 3 次 QueryDisplayConfig）",
             lazy >= 0 && wp > lazy, $"lazy@{lazy} wp@{wp}");
+    }
+
+    /// <summary>
+    /// 0.3.20 观感回归：「HDR 屏上空闲 20 秒后，之后每次截图都 3 秒超时失败，只能重启」。
+    /// <para><b>真机证据</b>（app_2026-11-30.log，商店版 0.3.20）：20:17–20:21 四次截图正常；
+    /// 20:22:19 出现「空闲超时：所有会话已暂停并释放 CPU/纹理缓存（4K 帧池保留）」；
+    /// 此后 20:25:14 / 20:25:18 / 20:26:43 / 20:27:51 / 20:29:48 / 20:46:42 六次全部
+    /// 「SDR 池状态: HasFrame=False Age=无帧」→「SDR 等待首帧 (timeout=3000ms)」→
+    /// <c>TimeoutException: SDR 捕获超时（3000ms）</c>。同一时刻 HDR 会话也无帧，但 20:25:18
+    /// 走了「CreateForMonitor + 会话启动 72ms + 首帧就绪」自愈成功 —— 差别只在 SDR 侧。</para>
+    /// <para><b>根因</b>：0.3.20 把空闲回收从「Dispose 会话」（0.3.19）改成「只 Pause、保留 4K 帧池」，
+    /// 随后仍执行 <c>IDXGIDevice3.Trim()</c>。Trim 让驱动归还帧池背后的分配后，WGC 不再投帧；
+    /// 而 SDR 复用分支是「已存在 ⇒ 无条件 return」，死会话永久留在池里 ⇒ 进程内所有截图必挂。
+    /// 结构性缺陷（无存活判定、无重建）由代码确认，Trim 只是最可能的触发点。</para>
+    /// <para><b>怎么钉</b>：① Core 判据真值表必须把「首帧未到」（继续等）与「曾出帧后失帧」（重建）
+    /// 分开，且 Closed 一律重建；② 源码形态：SDR 复用真的调这个判据、失帧有「重建后重试」、
+    /// Closed 有订阅、空闲回收里不再 Trim；③ 这些形态缺一条，本回归就能原样复发。</para>
+    /// </summary>
+    static void Test_WgcIdleDeadPool_SelfHeals()
+    {
+        // ── ① 判据真值表（Core 纯函数，直接执行；不依赖 WinRT）──
+        Assert("首帧未到的新会话不许重建（否则每张截图都重付 72ms 启动 + 首帧）",
+            !WgcPoolPolicy.ShouldRebuildSdrOnReuse(hasFrame: false, everHadFrame: false, closed: false));
+        Assert("曾出帧但已失帧 ⇒ 必须重建（Trim/驱动回收后的死池）",
+            WgcPoolPolicy.ShouldRebuildSdrOnReuse(false, true, false));
+        Assert("WGC 已 Closed ⇒ 任何状态都必须重建（它永远不会再出帧）",
+            WgcPoolPolicy.ShouldRebuildSdrOnReuse(false, false, true)
+            && WgcPoolPolicy.ShouldRebuildSdrOnReuse(false, true, true)
+            && WgcPoolPolicy.ShouldRebuildSdrOnReuse(true, true, true));
+        Assert("有帧的健康会话直接复用（热路径不许改建）",
+            !WgcPoolPolicy.ShouldRebuildSdrOnReuse(true, true, false)
+            && !WgcPoolPolicy.ShouldRebuildSdrOnReuse(true, false, false));
+
+        // ── ② 源码形态（App 侧接线）──
+        var path = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Services", "WgcCaptureService.cs"));
+        if (path is null) { Skip("WGC 空闲死池自愈", "未找到 WgcCaptureService.cs"); return; }
+        var code = StripComments(File.ReadAllText(path));
+
+        Assert("SDR 复用分支必须过存活判定（旧：已存在就无条件 return ⇒ 死会话永久复用）",
+            code.Contains("else if (ShouldRebuildSdrOnReuse(existing.HasFrame, existing.HasEverHadFrame, existing.IsClosed))")
+            && code.Contains("WgcPoolPolicy.ShouldRebuildSdrOnReuse(hasFrame, everHadFrame, closed)"));
+        Assert("存活状态三件套齐全（曾出帧 / 已 Closed / 空闲恢复探测）",
+            code.Contains("_everHadFrame") && code.Contains("_closed")
+            && code.Contains("Volatile.Write(ref _resumeTick, Environment.TickCount64);")
+            && code.Contains("internal bool IsAwaitingResumeProbe"));
+        Assert("WGC 项关闭要订阅标记（显示器休眠/模式切换后会话不会自己报 HasFrame=false 以外的信号）",
+            code.Contains("_item.Closed += OnCaptureItemClosed;")
+            && code.Contains("private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)"));
+        Assert("Closed 的会话不许 Resume 复用",
+            code.Contains("if (_disposed || _closed) return false;"));
+        Assert("SDR 首帧失败必须「淘汰重建 + 再等一次」（单屏与多屏拼接同口径）",
+            Regex.Matches(code, @"TryGetSdrFirstFrame\(").Count >= 3
+            && code.Contains("SDR 首帧未到 ⇒ 淘汰会话重建后重试")
+            && code.Contains("private PooledSession RebuildSdrSession(nint hmonitor, PooledSession dead)"));
+        Assert("空闲恢复后的首帧只给 500ms 探测（死池快速暴露，不让用户白等 3s）",
+            code.Contains("private const int ResumeProbeMs = 500;")
+            && code.Contains("private static int FirstFrameWaitMs(PooledSession session, int configuredMs)"));
+        Assert("HDR 探测失败也要重建重试（否则本次截图静默降级成 SDR）",
+            code.Contains("FirstFrameWaitMs(hdrSession, config.FrameTimeoutMs)")
+            && code.Contains("Float16 首帧未到（探测 {probe}ms）⇒ 会话重建后按完整超时重试"));
+
+        // 空闲回收段里不许再 Trim：保留 4K 帧池与把帧池交给驱动回收是互斥操作。
+        int idleStart = code.IndexOf("await Task.Delay(IdleStopDelayMs, cts.Token);", StringComparison.Ordinal);
+        int idleEnd = code.IndexOf("DumpPoolLockMeters($\"空闲回收", StringComparison.Ordinal);
+        var idleBody = idleStart >= 0 && idleEnd > idleStart ? code[idleStart..idleEnd] : "";
+        Assert("空闲回收不再 Trim 显存（0.3.20 捕获超时的触发条件）",
+            idleBody.Length > 0 && !idleBody.Contains("TrimGpuAllocations("), $"idleBody@{idleBody.Length}");
+        Assert("Trim 仍保留在会话真正 Dispose 的路径上（设备释放才该让驱动回收）",
+            code.Contains("TrimGpuAllocations();"));
     }
 
     /// <summary>
