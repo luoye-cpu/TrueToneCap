@@ -132,12 +132,30 @@ public sealed partial class WgcCaptureService : IDisposable
     }
 
     /// <summary>把当前许可状态同步到池内已有会话；没有许可时恢复系统边框。</summary>
+    /// <para>2026-12-01：拿到许可时**淘汰重建**而不是改属性 —— <c>IsBorderRequired</c> 对已经启动的会话
+    /// 可能被系统忽略（真机就是"许可 Allowed、日志全绿，黄框却一直挂着"），只有新会话才可靠。
+    /// 许可翻转很少发生，多付一次 72ms 启动换取"黄框必定消失"是值得的。</para>
     private void ApplyBorderlessPolicyToSessions()
     {
+        var drop = new List<PooledSession>();
         lock (_poolLock)
         {
-            foreach (var session in _sessionPool.Values)
-                session.SetBorderRequired(!s_borderlessAllowed);
+            foreach (var kv in _sessionPool)
+            {
+                if (s_borderlessAllowed) drop.Add(kv.Value);
+                else kv.Value.SetBorderRequired(true);
+            }
+            foreach (var s in drop)
+            {
+                foreach (var kv in _sessionPool)
+                    if (ReferenceEquals(kv.Value, s)) { _sessionPool.Remove(kv.Key); break; }
+            }
+        }
+        // Dispose 移出锁外（回调排水最长 2s）
+        foreach (var s in drop)
+        {
+            try { s.Dispose(); }
+            catch (Exception ex) { Log($"[WGC] 黄框旧会话释放失败: {ex.Message}"); }
         }
     }
 
@@ -382,6 +400,12 @@ public sealed partial class WgcCaptureService : IDisposable
         private volatile bool _everHadFrame;   // 本会话是否成功处理过至少一帧
         private volatile bool _closed;         // WGC 会话已 Closed（显示器休眠/会话被系统终止）
         private long _resumeTick;              // 非 0 = 刚从空闲恢复，还没见到帧（用短探测窗口）
+        // ═══ 2026-12-01：本会话是否真的关掉了系统黄框 ═══
+        // IsBorderRequired=false 在"用户没给许可"时不会抛异常，而是【静默忽略】——光靠 try/catch
+        // 判断不出来。这里改为"设置成功才算数"，空闲回收据此销毁仍带边框的会话：
+        // 0.3.19 靠空闲 Dispose 天然自愈；0.3.20 保留会话后，一条带边框的会话会让黄框常驻到进程退出。
+        private volatile bool _borderlessApplied;
+        internal bool BorderlessApplied => _borderlessApplied;
         internal bool HasEverHadFrame => _everHadFrame;
         internal bool IsClosed => _closed;
         /// <summary>刚从空闲暂停恢复、尚未到帧：首帧等待应走短探测窗口，死池能快速暴露。</summary>
@@ -496,7 +520,20 @@ public sealed partial class WgcCaptureService : IDisposable
                 // 避免“设置为 false 但被系统忽略”的静默假成功。
                 if (s_borderlessAllowed)
                 {
-                    try { _session.IsBorderRequired = false; } catch { }
+                    try
+                    {
+                        _session.IsBorderRequired = false;
+                        _borderlessApplied = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        // 以前是 catch { }：黄框复现时日志里一个字都没有，只能靠猜。
+                        LogInfo($"[Pool] {_hmonitor:X}: 关闭捕获边框失败（{ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}）⇒ 本会话按带边框处理");
+                    }
+                }
+                else
+                {
+                    LogInfo($"[Pool] {_hmonitor:X}: 没有 Borderless 许可 ⇒ 本会话保留系统捕获边框");
                 }
                 _session.StartCapture();
 
@@ -637,7 +674,16 @@ public sealed partial class WgcCaptureService : IDisposable
         {
             var session = _session;
             if (session is null) return;
-            try { session.IsBorderRequired = required; } catch { }
+            try
+            {
+                session.IsBorderRequired = required;
+                _borderlessApplied = !required;
+            }
+            catch (Exception ex)
+            {
+                if (!required) _borderlessApplied = false;
+                LogInfo($"[Pool] {_hmonitor:X}: IsBorderRequired={required} 设置失败: 0x{ex.HResult:X8} {ex.Message}");
+            }
         }
 
         private void OnFrameArrived(Direct3D11CaptureFramePool sender, object? args)
@@ -2261,6 +2307,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 // 超时 → 停止所有会话释放资源
                 long tLock = PerfMeter.Now();   // F5 仪表
                 bool anyHeld = false;           // 有选区窗冻结槽时不做 Trim/GC，避免卡用户正在看的预览
+                var dropBorderLeaks = new List<PooledSession>();
                 try
                 {
                     lock (_poolLock)
@@ -2283,17 +2330,37 @@ public sealed partial class WgcCaptureService : IDisposable
                             else
                             {
                                 // 不销毁会话：只释放 CPU/纹理缓存，4K 帧池保留，下一次截图恢复。
-                                foreach (var s in _sessionPool.Values)
+                                // ═══ 2026-12-01：唯独"没拿到无边框许可"的会话不能留 ═══
+                                // 它会把系统黄框一直挂在屏幕上（0.3.19 靠空闲 Dispose 自愈；0.3.20 改成
+                                // 保留会话后，这条路径第一次变成"黄框常驻直到退出进程"）。
+                                // 代价只是这类用户每次截图重建一次会话；拿到许可的会话仍然保留帧池。
+                                var borderLeaks = new List<PooledSession>();
+                                foreach (var kv in _sessionPool)
                                 {
-                                    try { s.Pause(); }
+                                    try { kv.Value.Pause(); }
                                     catch (Exception ex) { Log($"[WGC] 空闲暂停失败: {ex.Message}"); }
+                                    if (!kv.Value.BorderlessApplied) borderLeaks.Add(kv.Value);
                                 }
+                                foreach (var s in borderLeaks)
+                                {
+                                    foreach (var kv in _sessionPool)
+                                        if (ReferenceEquals(kv.Value, s)) { _sessionPool.Remove(kv.Key); break; }
+                                }
+                                dropBorderLeaks.AddRange(borderLeaks);
                                 Log("[WGC] 空闲超时：所有会话已暂停并释放 CPU/纹理缓存（4K 帧池保留）");
+                                if (borderLeaks.Count > 0)
+                                    LogInfo($"[WGC] 空闲回收：{borderLeaks.Count} 条会话没有无边框许可 ⇒ 已销毁（否则系统黄框会一直显示）。可在“设置 → 隐私和安全性 → 截屏边框”允许本应用关闭边框。");
                             }
                         }
                     }
                 }
                 finally { RecordPoolLock(LockIdleStop, tLock); }
+                // 黄框会话的 Dispose 移到锁外：内含最长 2s 的回调排水
+                foreach (var s in dropBorderLeaks)
+                {
+                    try { s.Dispose(); }
+                    catch (Exception ex) { Log($"[WGC] 黄框会话释放失败: {ex.Message}"); }
+                }
                 // 有选区窗冻结槽：用户正在用预览，跳过 GC，等下一轮真正空闲。
                 if (anyHeld) return;
                 // ═══ 2026-11-30（0.3.20 捕获超时回归）═══

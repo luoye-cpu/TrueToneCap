@@ -225,6 +225,7 @@ public static class CorePipelineTests
         // 上一条只看源码形态；这两条补行为：逐屏能力真值表（Core 纯函数）+ 探针判据"会红"哨兵
         Test_Display_PerMonitorCapabilityTruthTable();
         Test_WgcIdleDeadPool_SelfHeals();   // 2026-11-30：0.3.20 空闲恢复后 SDR 截图永久 3s 超时
+        Test_WgcBorderless_StaleSessionsDropped();   // 2026-12-01：系统黄框常驻（会话带着边框过夜）
         Test_Edid_ReadIsHandleDriven_NotFirstMatch();
         Test_Edid_ChromaticityBitsMatchSpec();
         Test_OcrPreviewWindow_ConstructionGuarded();
@@ -14748,6 +14749,43 @@ public static class CorePipelineTests
             idleBody.Length > 0 && !idleBody.Contains("TrimGpuAllocations("), $"idleBody@{idleBody.Length}");
         Assert("Trim 仍保留在会话真正 Dispose 的路径上（设备释放才该让驱动回收）",
             code.Contains("TrimGpuAllocations();"));
+    }
+
+    /// <summary>
+    /// 2026-12-01 真机：屏幕四边常驻 3px 黄色边框（RGB≈253,229,63），杀掉 TrueToneCap 进程后
+    /// 一瞬间消失 —— 是 WGC 捕获提示框，不是显示器/系统主题/截图工具的。
+    /// <para><b>为什么授权明明允许还出框</b>：注册表三层都是 Allow（机器级、用户级、本包），
+    /// 清单有 <c>graphicsCaptureWithOutBorder</c>，日志每次截图前都是「Borderless 许可: Allowed」。
+    /// 但 0.3.19 的空闲回收会 Dispose 会话 ⇒ 每条会话都是新的，边框设置每次都重新生效；
+    /// 0.3.20 改成"保留 4K 帧池"⇒ 只要有一条会话在创建时没拿到无边框（或被系统静默忽略），
+    /// 它就一直活到进程退出，黄框也就一直挂在屏幕上。0.3.19 里这是"最多闪一下"，0.3.20 变成"过夜"。</para>
+    /// <para><b>怎么钉</b>：① 每条会话必须记录"无边框是否真的设置成功"（IsBorderRequired=false
+    /// 在未授权时不会抛异常，只会被忽略，所以不能再靠 try/catch 判断）；② 设置失败必须落日志，
+    /// 不许再 catch { }；③ 空闲回收要把仍带边框的会话销毁；④ 许可翻转为允许时，旧会话直接淘汰重建
+    /// （改已启动会话的属性可能被系统忽略，真机就是这么挂着黄框的）。</para>
+    /// </summary>
+    static void Test_WgcBorderless_StaleSessionsDropped()
+    {
+        var path = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Services", "WgcCaptureService.cs"));
+        if (path is null) { Skip("WGC 黄框会话回收", "未找到 WgcCaptureService.cs"); return; }
+        var code = StripComments(File.ReadAllText(path));
+
+        Assert("每条会话记录无边框是否真的生效（静默忽略不能算成功）",
+            code.Contains("private volatile bool _borderlessApplied;")
+            && code.Contains("internal bool BorderlessApplied => _borderlessApplied;"));
+        Assert("设置边框必须落日志，不许再静默吞掉（黄框复现时日志里一个字都没有）",
+            !code.Contains("try { _session.IsBorderRequired = false; } catch { }")
+            && code.Contains("关闭捕获边框失败（{ex.GetType().Name} 0x{ex.HResult:X8}")
+            && code.Contains("IsBorderRequired={required} 设置失败: 0x{ex.HResult:X8}"));
+        Assert("没有无边框许可的会话必须在空闲回收时销毁（否则黄框常驻到进程退出）",
+            code.Contains("if (!kv.Value.BorderlessApplied) borderLeaks.Add(kv.Value);")
+            && code.Contains("没有无边框许可 ⇒ 已销毁（否则系统黄框会一直显示）")
+            && code.Contains("黄框会话释放失败"));
+        Assert("许可翻转为允许时淘汰旧会话重建（改已启动会话的属性可能被系统忽略）",
+            code.Contains("if (s_borderlessAllowed) drop.Add(kv.Value);")
+            && code.Contains("黄框旧会话释放失败"));
+        Assert("没有许可时明确记一条（免得用户以为程序没申请）",
+            code.Contains("没有 Borderless 许可 ⇒ 本会话保留系统捕获边框"));
     }
 
     /// <summary>
