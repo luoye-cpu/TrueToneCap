@@ -41,7 +41,7 @@
       "sha256": "daec8dabe35f988cf7eed65f83df31a7fb54a9c0e07ede9bbfef9d125f81e1d4",
       "sizeBytes": 16955904,
       "license": "BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear AND IJG AND MIT AND Zlib AND libpng-2.0 AND LicenseRef-AOM-Standard-Patent-License-1.0",
-      "licenseDetail": "以 licenses/INDEX.json 为准（2026-09-20 已核对，11 项 shippedIn=avifenc.exe 全部列入 licenseFiles）。⚠️ 与合规审计简报的冲突: 简报称 libavif v1.4.2 = BSD-3-Clause，但 licenses/libavif-BSD-2-Clause.txt 正文只有 2 个条件（Joe Drago, Copyright 2019），INDEX.json 亦登记为 BSD-2-Clause —— 两边证据都留在此，未擅自取舍，取哪个请人工定夺。同一文件内还含 dav1d(IJG 派生) 段与一份 Apache-2.0 全文，实测该 Apache 段标题下写明只适用 'Files: android_jni/gradlew*'（Gradle 包装脚本，Windows 下 avifenc.exe 不链入），故【未】把 Apache-2.0 写进上面的表达式。静态编入: libaom 3.14.1 = BSD-2-Clause + AOM 标准专利许可 1.0; SVT-AV1 v4.1.0 = licenses/ 下同时存 BSD-2-Clause(2019) 与 BSD-3-Clause-Clear(2021) 两份全文，INDEX.json 两份都登记在 avifenc 名下（未判定 v4.1.0 适用哪份），已核实 Clear 版第 23 行原文『NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE GRANTED BY THIS LICENSE.』= 明文不授予专利权，与 libjxl/libwebp 相反; libargparse = MIT; zlib = Zlib; libpng = libpng-2.0; libjpeg-turbo = IJG + BSD-3-Clause。",
+      "licenseDetail": "以 licenses/INDEX.json 为准（2026-09-20 已核对，11 项 shippedIn=avifenc.exe 全部列入 licenseFiles）。⚠️ 与合规审计简报的冲突: 简报称 libavif v1.4.2 = BSD-3-Clause，但 licenses/libavif-BSD-2-Clause.txt 正文只有 2 个条件（Joe Drago, Copyright 2019），INDEX.json 亦登记为 BSD-2-Clause —— 两边证据都留在此，未擅自取舍，取哪个请人工定夺。同一文件内还含 dav1d(IJG 派生) 段与一份 Apache-2.0 全文，实测该 Apache 段标题下写明只适用 'Files: android_jni/gradlew*'（Gradle 包装脚本，Windows 下 avifenc.exe 不链入），故【未】把 Apache-2.0 写进上面的表达式。静态编入: libaom 3.15.3 = BSD-2-Clause + AOM 标准专利许可 1.0; SVT-AV1 v4.3.0 = licenses/ 下同时存 BSD-2-Clause(2019) 与 BSD-3-Clause-Clear(2021) 两份全文，INDEX.json 两份都登记在 avifenc 名下（未判定 v4.3.0 适用哪份），已核实 Clear 版第 23 行原文『NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE GRANTED BY THIS LICENSE.』= 明文不授予专利权，与 libjxl/libwebp 相反; libargparse = MIT; zlib = Zlib; libpng = libpng-2.0; libjpeg-turbo = IJG + BSD-3-Clause。",
       "licenseFiles": ["libavif-BSD-2-Clause.txt", "libaom-BSD-2-Clause.txt", "libaom-LicenseRef-AOM-Patent-License-1.0.txt", "libargparse-MIT.txt", "svt-av1-BSD-2-Clause.txt", "svt-av1-BSD-3-Clause-Clear.txt", "svt-av1-LicenseRef-AOM-Patent-License-1.0.txt", "zlib-Zlib.txt", "libpng-libpng-2.0.txt", "libjpeg-turbo-BSD-3-Clause.txt", "libjpeg-turbo-IJG.txt"]
     },
     {
@@ -77,7 +77,7 @@
     {
       "file": "cjxl.exe",
       "project": "libjxl",
-      "version": "0.12.0",
+      "version": "0.13.0",
       "versionDetail": "cjxl v0.13.0 5a7da83 [_AVX2_,SSE4,SSE2] {Clang 22.1.3}",
       "versionSource": "cjxl.exe --version (2026-12-02 实测)",
       "upstream": "https://github.com/libjxl/libjxl/releases —— 上游预编译件 jxl-x64-windows-static.zip（v0.13.0）",
@@ -85,7 +85,7 @@
       "sha256": "20b49ec4a017e0ad02f44606aed488dc5f98a996ff3cbbd23ab8032fae748d97",
       "sizeBytes": 5347840,
       "license": "BSD-3-Clause AND IJG AND MIT AND Zlib AND libpng-2.0 AND Apache-2.0 AND LicenseRef-Google-BSD-plus-Patents",
-      "licenseDetail": "以 licenses/INDEX.json 为准（10 项 shippedIn=cjxl.exe 全列，与 cjpegli 同一发行包、同一许可集）。libjxl 0.11.2 本体 BSD-3-Clause；⚠️ 专利授权【不在】BSD-3-Clause 正文里 —— 实测 licenses/libjxl-BSD-3-Clause.txt 全文 0 次出现 'patent'，它是独立的『Additional IP Rights Grant (Patents)』一节，INDEX.json 给的 SPDX 占位符是 LicenseRef-Google-BSD-plus-Patents（文件名为 libjxl-LicenseRef-Google-Patent-Grant.txt）。故审计简报所称『BSD-3-Clause（含专利授权条款）』需按两项并列理解。其余静态项: highway = Apache-2.0、skcms = BSD-3-Clause、brotli = MIT、libpng/zlib/libjpeg-turbo 取 libjxl 自带版本(-libjxl-pin- 前缀)。❗ 已知未闭环义务: INDEX.json 的 notLocated 记录 sjpeg 已确认静态链入（二进制里有 sjpeg::Encode 符号），许可全文已随包：licenses/sjpeg-Apache-2.0.txt（取自 libjxl 固定的 submodule commit，上游未给 tag）。",
+      "licenseDetail": "以 licenses/INDEX.json 为准（10 项 shippedIn=cjxl.exe 全列，与 cjpegli 同一发行包、同一许可集）。libjxl 0.13.0 本体 BSD-3-Clause；⚠️ 专利授权【不在】BSD-3-Clause 正文里 —— 实测 licenses/libjxl-BSD-3-Clause.txt 全文 0 次出现 'patent'，它是独立的『Additional IP Rights Grant (Patents)』一节，INDEX.json 给的 SPDX 占位符是 LicenseRef-Google-BSD-plus-Patents（文件名为 libjxl-LicenseRef-Google-Patent-Grant.txt）。故审计简报所称『BSD-3-Clause（含专利授权条款）』需按两项并列理解。其余静态项: highway = Apache-2.0、skcms = BSD-3-Clause、brotli = MIT、libpng/zlib/libjpeg-turbo 取 libjxl 自带版本(-libjxl-pin- 前缀)。❗ 已知未闭环义务: INDEX.json 的 notLocated 记录 sjpeg 已确认静态链入（二进制里有 sjpeg::Encode 符号），许可全文已随包：licenses/sjpeg-Apache-2.0.txt（取自 libjxl 固定的 submodule commit，上游未给 tag）。",
       "licenseFiles": ["libjxl-BSD-3-Clause.txt", "libjxl-LicenseRef-Google-Patent-Grant.txt", "highway-Apache-2.0.txt", "skcms-BSD-3-Clause.txt", "brotli-MIT.txt", "libpng-libjxl-pin-libpng-2.0.txt", "zlib-libjxl-pin-Zlib.txt", "libjpeg-turbo-libjxl-pin-BSD-3-Clause.txt", "libjpeg-turbo-libjxl-pin-IJG.txt", "sjpeg-Apache-2.0.txt"]
     },
     {
@@ -100,7 +100,7 @@
       "sha256": "9445424b9b2840b4b9e69deb8216b05619aebcdc51ba8c801e67050301c02408",
       "sizeBytes": 421888,
       "license": "BSD-3-Clause AND LicenseRef-Google-WebM-Patent-Grant",
-      "licenseDetail": "以 licenses/INDEX.json 为准（2 项 shippedIn=cwebp.exe 全列）。libwebp 1.5.0 本体 BSD-3-Clause。与 libjxl 同理: 专利授权是独立的『Additional IP Rights Grant (Patents)』一节（licenses/libwebp-LicenseRef-Google-WebM-Patent-Grant.txt），不在 BSD-3-Clause 正文内，故表达式两项并列。libsharpyuv 0.4.1 属 libwebp 同一仓库、同一许可，不单独列文件。",
+      "licenseDetail": "以 licenses/INDEX.json 为准（2 项 shippedIn=cwebp.exe 全列）。libwebp 1.6.0 本体 BSD-3-Clause。与 libjxl 同理: 专利授权是独立的『Additional IP Rights Grant (Patents)』一节（licenses/libwebp-LicenseRef-Google-WebM-Patent-Grant.txt），不在 BSD-3-Clause 正文内，故表达式两项并列。libsharpyuv 0.4.2 属 libwebp 同一仓库、同一许可，不单独列文件。",
       "licenseFiles": ["libwebp-BSD-3-Clause.txt", "libwebp-LicenseRef-Google-WebM-Patent-Grant.txt"]
     },
     {

@@ -240,3 +240,15 @@ libwebp 1.6.0 的 NEWS 原文：`-mt returns same results as single-threaded los
 - **验证**：Release 构建 0 警告 / 0 错误；全量 8 套件 **3020 断言通过 / 0 失败**（`--unit-tests` 2291、`--color-tests` 291、`--encoding-tests` 23、`--service-tests` 4、`--ocr-tests` 74、`--qr-tests` 47、`--format-tests` 52、`--usability-tests` 238）；`--avif-caps --ffprobe` 实测 LibAom 420/422/444 与 8/10/12-bit、SvtAv1 420/≤10-bit 全部符合声明；cwebp `-q 90 -m 4 -mt`、cjxl SDR/HDR、avifenc aom/svt 冒烟均成功；色彩管线判据 3/3 通过。3 处外部判据（ICC ProfileID、lcms2 读回、TIFF/PNG 外部裁判）因本机缺 numpy/lcms 夹具未判。
 - **构建脚本修正**：`scripts/build-avifenc.py` 补 `__main__` 入口（原文件只有 `main()` 定义，按文档执行不会跑）；补 `-DFETCHCONTENT_SOURCE_DIR_LIBAOM` 覆盖（libavif 1.4.2 只设 `..._AOM`，ext/aom 会被静默忽略）；`vcvarsall` 探测改用短 PATH，避免长 PATH 触发 cmd 8191 字符上限。
 - **遗留说明**：cwebp 构建时在构建树内给 libwebp `cmake/cpu.cmake` 的 SIMD 探测加了空列表保护（CMake 4.4 + MSVC 会把 `NOTFOUND` 当源文件）；SVT-AV1 4.3.0 仍只支持 4:2:0/≤10-bit，与现有能力表一致；cjxl 0.13.0 上游仍标 evaluation release，已按生产参数实测通过。
+
+---
+
+## 11. 收盘复核（2026-12-02，提交后）
+
+- **NuGet 直接依赖**：除 WinML 外均为当前最新 stable。WinML 最新 stable 是 `2.6.93`（ORT 1.30.1），但 WindowsAppSDK `2.7.0` 的 `Microsoft.WindowsAppSDK.ML.targets` 有精确版本守卫，要求 `_WindowsAppSDKMLExpectedAIMLPackageVersion = 2.5.96`；实测升到 `2.6.93` 会在 App 构建阶段报 “requires ... 2.5.96, but 2.6.93 was resolved”。`2.5.103` 是当前构建链已验证可用的版本，不能仅凭 NuGet 最新版继续上调。
+- **原生工具**：`libavif 1.4.2`、`libaom 3.15.3`、`zlib 1.4`、`libpng 1.6.59`、`libwebp 1.6.0`、`libjxl 0.13.0` 已是各自上游最新。仍有三项未跟进，均为独立重建轮、不是本轮漏改：
+  - SVT-AV1 上游已到 `v4.3.1`，随包 `avifenc` 内为 `v4.3.0`；
+  - libdeflate 上游已到 `v1.27`，随包 `deflate.dll` 为 `1.26`（构建配方在项目外 `C:\PLAN\libdeflate-bench`，重建需先征得同意）；
+  - google/jpegli 无 release，上游 HEAD 已到 `c7d342c`，当前 `ttc_jpegli.dll` 固定 `031a007`；重建必须重跑 12 组逐字节门禁。
+- **清单元数据**：本轮修正 `tools-manifest.json` 的 `cjxl.exe.version`（`0.12.0` → `0.13.0`）及 avifenc/cjxl/cwebp 的 `licenseDetail` 版本串；三枚二进制未改动，SHA256/大小不变。
+
