@@ -91,7 +91,7 @@ Selection, annotation, OCR, translation — everything happens in real-time on a
 
 | 组件 | 版本 | 说明 |
 |------|------|------|
-| .NET SDK | `11.0.100-preview.7.26381.103` | `global.json` 里写的是**下限**（`rollForward: latestPatch`、`allowPrerelease: true`）⇒ 本机实际解析到 `11.0.100-rc.1.26425.128`；需含 Windows 桌面负载 |
+| .NET SDK | `11.0.100` | `global.json` 固定 `11.0.100`（`rollForward: latestPatch`、`allowPrerelease: false`）；需含 Windows 桌面负载 |
 | Windows SDK | ≥ 10.0.26100.0 | 需要 `fxc.exe` 编译 HLSL 着色器；构建脚本会**枚举已安装的最高版本**，不要写死具体版本号 |
 | GPU | 支持 D3D11 的显卡 | 色彩管线与硬件编码必需 |
 

@@ -104,7 +104,20 @@ def msvc_env(src):
     bat = os.path.join(os.environ["TEMP"], "ttc-msvc-env.bat")
     with open(bat, "w", encoding="ascii", newline="\r\n") as f:
         f.write("@echo off\r\ncall \"%s\" x64\r\nset\r\n" % VCVARSALL)
-    p = subprocess.run(["cmd", "/d", "/c", bat], capture_output=True, text=True, cwd=src)
+    # The caller's PATH can be several KB long (IDE/sandbox shims). vcvarsall's
+    # internal `set PATH=...` then exceeds cmd.exe's 8191-char line limit and
+    # dies with "The input line is too long". vcvarsall only needs the system
+    # directories, so give the probe a short PATH; the harvested VS PATH is
+    # extended with the original PATH below for git/cmake/ninja.
+    bat_env = dict(os.environ)
+    bat_env["PATH"] = os.pathsep.join((
+        r"C:\Windows\System32",
+        r"C:\Windows",
+        r"C:\Windows\System32\Wbem",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0",
+    ))
+    p = subprocess.run(["cmd", "/d", "/c", bat], capture_output=True, text=True,
+                       cwd=src, env=bat_env)
     # Keys are upper-cased on purpose: cmd's `set` prints `Path=` while os.environ has
     # `PATH=`; the shell-spawned MSYS PATH must be *replaced*, not shadowed, or cl.exe
     # stays unreachable and every compile fails on missing stddef.h.
@@ -218,6 +231,14 @@ def main():
         env["PATH"] = os.path.dirname(nasm) + os.pathsep + env["PATH"]
         print("[OK] nasm: %s" % nasm)
 
+    # libavif 1.4.2 declares the aom FetchContent target as "libaom" but only
+    # sets FETCHCONTENT_SOURCE_DIR_AOM, which FetchContent ignores. Without
+    # this override ext/aom is silently ignored and the build clones libavif's
+    # pin (v3.14.1) instead of the intended upgrade.
+    aom_ext = os.path.join(src, "ext", "aom")
+    if os.path.isdir(aom_ext):
+        CONFIGURE.append("-DFETCHCONTENT_SOURCE_DIR_LIBAOM=%s" % aom_ext)
+
     if "--build-only" not in args:
         if run(CONFIGURE, env, src, LOG) != 0:
             print("[FAIL] configure -- see %s" % LOG)
@@ -248,3 +269,7 @@ def main():
             return 0
     print("[FAIL] avifenc.exe not produced")
     return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

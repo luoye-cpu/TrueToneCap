@@ -20,11 +20,12 @@
   <ItemGroup>
     <!-- ── UI 框架 (App / LogViewer) ──
          2026-10-07: WindowsAppSDK 2.4.0 → 2.5.1。
+         2026-12-02: 2.6.5 → 2.7.0（2026-11-17 发布；依赖 WinML [2.5.96,3.0.0)）。
          收益: 一并前移 WinUI/AI/ML/Foundation 等卫星包，并把传递引入的
                Microsoft.WindowsAppSDK.ML 从 2.1.74（内含 ORT 1.24）抬到 2.1.94，
                降低"传递旧 ORT 与显式 WinML 2.4.89 共存"的复杂度。
          ⚠ 本包是 App/LogViewer 的 WinUI 3 基座，升级牵动面最广，必须整套回归。 -->
-    <PackageVersion Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
     <PackageVersion Include="Microsoft.Graphics.Win2D" Version="1.4.0" />
 
     <!-- ── 依赖注入 (App) ──
@@ -34,10 +35,9 @@
          现状: 维护者拍板走完整迁移，本包与 System.Drawing.Common 一并切到
                11.0.0-rc.2（go-live 支持，构建号与 global.json 的 SDK 11.0.100-rc.2.26504.105
                完全同源）。锁文件已随之重生成。
-         ⏳ GA 收口（预计 2026-11-10，.NET Conf 2026）: 11.0.0 stable 发布后把
-            两个包连同 SDK 一起换成 stable 版，并在 global.json 关掉 allowPrerelease。
-            在此之前保持 allowPrerelease: true。 -->
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0-rc.3.26522.148" />
+         ✅ 2026-12-02 GA 收口: .NET 11 已 GA。两个包切到 11.0.0 stable，
+            global.json 改为 11.0.100 且 allowPrerelease: false。 -->
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
 
     <!-- ── 推理 / 图形 (Core) ──
          ═══ 2026-10-07 迁移：Microsoft.ML.OnnxRuntime.DirectML → Microsoft.Windows.AI.MachineLearning ═══
@@ -54,8 +54,9 @@
              framework-dependent 模式，本仓是 self-contained（App.csproj:8,15），拿不到该收益。
            - 许可性质变化：WinML 是 Microsoft 专有 EULA（含赔偿担保条款），
              非 ORT 那样的 MIT。台账见 licenses/INDEX.json。
-         版本 2.4.89 为实测验证过的稳定版（内含 ORT 1.27.20260711.1.7b7c0e2）。 -->
-    <PackageVersion Include="Microsoft.Windows.AI.MachineLearning" Version="2.5.96" />
+         版本 2.5.103 为 2026-12-02 发布的当前稳定版（内含 ORT 1.28.3，与 2.5.96 同源）；
+         2.4.89 为历史实测基线（内含 ORT 1.27.20260711.1.7b7c0e2）。 -->
+    <PackageVersion Include="Microsoft.Windows.AI.MachineLearning" Version="2.5.103" />
     <PackageVersion Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageVersion Include="Vortice.DXGI" Version="3.8.3" />
 
@@ -75,13 +76,13 @@
     <!-- ── 测试/工具 (Test / Tools) ──
          仅用于生成测试图，不随主程序发布。
          
-         ═══ 2026-11-08: Upgrade to .NET 11 RC3 (GO version / 最终候选版) ═══
+         ═══ 2026-12-02: Upgrade to .NET 11 GA ═══
          Reason / 原因：跟随上述 Microsoft.Extensions.DependencyInjection 升级
-                       到同一 RC3 构建号，保持同源一致性。
+                       到同一 11.0.0 stable，保持同源一致性。
          
          Note / 说明：此处的 System.Drawing.Common 是测试项目依赖，
                     与 App 项目的依赖注入包必须保持完全相同的版本号 -->
-    <PackageVersion Include="System.Drawing.Common" Version="11.0.0-rc.3.26522.148" />
+    <PackageVersion Include="System.Drawing.Common" Version="11.0.0" />
   </ItemGroup>
 
 </Project>
