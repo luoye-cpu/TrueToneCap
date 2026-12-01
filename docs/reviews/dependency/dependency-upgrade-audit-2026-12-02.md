@@ -18,7 +18,7 @@
 
 3. **cwebp 1.5.0 → 1.6.0**：应用当前用 `-mt` 多线程（`NativeWebPEncoder.cs:81`），而 libwebp 1.5.0 的已知回归正是"`-mt` 的无损结果与单线程不一致"，1.6.0 修复。这不只是版本新，是**产物确定性 bug**。
 4. **cjxl 0.12.0 → 0.13.0**（2026-11-11）：解码/编码/格式插件大轮安全加固 + 无损压缩改进。上游自称"evaluation release"，所以放 P1 而不是 P0，必须跑参数与产物回归。
-5. **重建 avifenc**：外壳还是 libavif 1.4.2（最新，没问题），但内部三个关键组件落后：libaom `3.14.1 → 3.15.3`、SVT-AV1 `4.1.0 → 4.3.0`、zlib `1.3.2 → 1.4`。SVT 4.3 官方称同质量周期效率 +5–8%、多线程耗时 −10–11%；zlib 1.4 带十余项安全修复。需要改 `scripts/build-avifenc.py` 的 pin，属中等工作量。
+5. **重建 avifenc**：外壳还是 libavif 1.4.2（最新，没问题），但内部三个关键组件落后：libaom `3.14.1 → 3.15.3`、SVT-AV1 `4.1.0 → 4.3.1`、zlib `1.3.2 → 1.4`。SVT 4.3 官方称同质量周期效率 +5–8%、多线程耗时 −10–11%；4.3.1 又把静图 preset 5–9 的 CPU 降 5–10%；zlib 1.4 带十余项安全修复。需要改 `scripts/build-avifenc.py` 的 pin，属中等工作量。
 6. **Windows App SDK 2.6.5 → 2.7.0**（2026-11-17）：小版本，主要是 WinUI 修复 + ONNX Runtime 1.28.3 + ARM64EC 启动修复；对现产品收益有限，但 2.7.0 已是当前稳定推荐版本。必须整套回归（自包含运行时、MSIX、托盘/热键/Toast/Mica）。
 
 **P2，观察或不急**
@@ -29,7 +29,7 @@
 
 **确认不用动**
 
-- Win2D `1.4.0`（最新）、Vortice `3.8.3`（最新）、ZXing.Net `0.16.11`（最新）、libavif `1.4.2`（最新）、libdeflate `1.26`（最新）、libpng `1.6.59`（最新）、PP-OCRv6 medium（PaddleOCR 3.7.0 仍是当前代）。
+- Win2D `1.4.0`（最新）、Vortice `3.8.3`（最新）、ZXing.Net `0.16.11`（最新）、libavif `1.4.2`（最新）、libdeflate `1.27`（最新）、libpng `1.6.59`（最新）、PP-OCRv6 medium（PaddleOCR 3.7.0 仍是当前代）。
 
 **能力缺口（不是升级项，单列）**
 
@@ -246,9 +246,36 @@ libwebp 1.6.0 的 NEWS 原文：`-mt returns same results as single-threaded los
 ## 11. 收盘复核（2026-12-02，提交后）
 
 - **NuGet 直接依赖**：除 WinML 外均为当前最新 stable。WinML 最新 stable 是 `2.6.93`（ORT 1.30.1），但 WindowsAppSDK `2.7.0` 的 `Microsoft.WindowsAppSDK.ML.targets` 有精确版本守卫，要求 `_WindowsAppSDKMLExpectedAIMLPackageVersion = 2.5.96`；实测升到 `2.6.93` 会在 App 构建阶段报 “requires ... 2.5.96, but 2.6.93 was resolved”。`2.5.103` 是当前构建链已验证可用的版本，不能仅凭 NuGet 最新版继续上调。
-- **原生工具**：`libavif 1.4.2`、`libaom 3.15.3`、`zlib 1.4`、`libpng 1.6.59`、`libwebp 1.6.0`、`libjxl 0.13.0` 已是各自上游最新。仍有三项未跟进，均为独立重建轮、不是本轮漏改：
-  - SVT-AV1 上游已到 `v4.3.1`，随包 `avifenc` 内为 `v4.3.0`；
-  - libdeflate 上游已到 `v1.27`，随包 `deflate.dll` 为 `1.26`（构建配方在项目外 `C:\PLAN\libdeflate-bench`，重建需先征得同意）；
-  - google/jpegli 无 release，上游 HEAD 已到 `c7d342c`，当前 `ttc_jpegli.dll` 固定 `031a007`；重建必须重跑 12 组逐字节门禁。
+- **原生工具**：`libavif 1.4.2`、`libaom 3.15.3`、`zlib 1.4`、`libpng 1.6.59`、`libwebp 1.6.0`、`libjxl 0.13.0` 已是各自上游最新。收盘时曾有三项未跟进，均已在同日收尾完成（详见 §12）：
+  - SVT-AV1 已从 `v4.3.0` 升到 `v4.3.1`，`avifenc.exe` 已 clean rebuild；
+  - libdeflate 已从 `v1.26` 升到 `v1.27`，`deflate.dll` 已重建成 191,488 B；
+  - google/jpegli 已按 HEAD `c7d342c` 重建 `cjpegli.exe` 与 `ttc_jpegli.dll`，逐字节门禁 15/15 通过。
 - **清单元数据**：本轮修正 `tools-manifest.json` 的 `cjxl.exe.version`（`0.12.0` → `0.13.0`）及 avifenc/cjxl/cwebp 的 `licenseDetail` 版本串；三枚二进制未改动，SHA256/大小不变。
+
+---
+
+## 12. 三项原生依赖收尾（2026-12-02，同日晚间）
+
+用户确认“直接更新、在新版本上构建”后，§11 列出的三项落后依赖已全部重建并替换进 `src/TrueToneCap.Core/Resources/`：
+
+| 件 | 最终版本 | 大小 | SHA256 |
+|---|---|---|---|
+| `avifenc.exe` | libavif 1.4.2；aom 3.15.3；**SVT-AV1 4.3.1**；zlib 1.4；libpng 1.6.59 | 17,007,616 B | `11e4df12663eb871fe1f7eaf5acd3f1e17be05cc10886b3ec8806f3d5e2b6c10` |
+| `deflate.dll` | **libdeflate 1.27**（commit `1b173899`） | 191,488 B | `fd57144c28dcc8735980049ccfee24a27a0794817a1fa3f0ce310c3f94889d5a` |
+| `cjpegli.exe` | google/jpegli **HEAD `c7d342c`** | 760,320 B | `9a430b383016993650a338483bca1c34fd3487b10e5721211423139210228866` |
+| `ttc_jpegli.dll` | google/jpegli **HEAD `c7d342c`**（shim `0.12.0-shim1`） | 732,672 B | `90e94a3cc7a7dad7707b068817c1e6277acd4792efdeaa3a7336d32168604a0f` |
+
+**SVT-AV1 4.3.1 的构建坑（已写进 manifest）**：替换 `ext/SVT-AV1` 整树后，tar 内文件 mtime 早于旧 Ninja 对象，libavif 的 `codec_svt.c` 没有重编译，首次增量产物在 `--codec svt` 打印 config 后以 `0xC0000005` 崩溃。删除 `build/` 做 clean rebuild 后，`--version` 为 `1.4.2 (aom v3.15.3, svt v4.3.1)`，aom 4:4:4 与 SVT 4:2:0 冒烟均成功。SVT 仍只支持 4:2:0/≤10-bit，`--yuv 444` 仍报 `Only support 420 now`。
+
+**libdeflate 1.27**：新增 `scripts/build-libdeflate.py`，从 `v1.27` 源码构建 `libdeflate_shared`；`dumpbin /exports` 已核对 `libdeflate_alloc_compressor` / `free_compressor` / `zlib_compress_bound` / `zlib_compress` 导出。旧件备份在 `.workbuddy-ai/native-2026-12-02/old/deflate-1.26.dll`。
+
+**jpegli HEAD**：`cjpegli.exe` 与 `ttc_jpegli.dll` 同树同参重建；末尾逐字节门禁 **15/15 PASS**（12 参数组合 + ICC 回读 3 例）。二进制字符串扫描 0 处 `libpng` / `libjpeg-turbo` 版本串，链接闭包仍为 `jpegli-static + jpegli_extras-internal + jpegli_threads + jpegli_cms + hwy + lcms2`，没有把 jpegli 钉的旧版 libpng 1.6.47 / libjpeg-turbo 2.1.5.1 带进来。
+
+**验证**：
+
+- Release 构建 0 警告 / 0 错误。
+- `TrueToneCap.Tools --avif-caps --ffprobe` 实测：`avifenc` 自报 `1.4.2 (aom [enc/dec]:v3.15.3, svt [enc]:v4.3.1)`，SVT-AV1 已编译进二进制；SvtAv1 实测 420 / ≤10-bit / HDR，LibAom 实测 420/422/444 / ≤12-bit / HDR，与静态能力表一致。
+- 全量 8 套件 **3020 断言通过 / 0 失败**（unit 2291 / color 291 / encoding 23 / service 4 / OCR 74 / QR 47 / format 52 / usability 238；unit 套件 1 项跳过，本机无 AV1 MFT 编码器）。
+- 外部判据：色度旋钮、参数扫描、色域深度、Ramp、CICP、JPEG ICC 回读、ICC 矩阵、AV1C、审计回环、自产 ICC lcms2 读回、NVENC 矩阵/摆幅均通过；`icc_profile_id_check.py` 因候选 ICC 无 ProfileID、`tiff_png_referee.py` 因本机缺 numpy 未判——**2 处未判，不是通过**。
+- 测试宿主的 `native/` 里曾留有 2026-11-12 的旧 `ttc_jpegli.dll`（731,136 B）。`NativeLibraryResolver` 对已存在的 native 文件直接跳过，导致第一轮全量校验实际加载的是旧 DLL。删除所有与 `Resources/` 哈希不一致的 native 陈旧副本后重跑，Test Release 的 `native/ttc_jpegli.dll` 已为 732,672 B、SHA256 与 Resources 一致，第二轮全量校验才真正覆盖新 DLL。这正是 `scripts/build-cjpegli.py` 反复提示“删除 bin 下陈旧副本”的原因。
 

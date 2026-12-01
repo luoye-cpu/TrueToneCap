@@ -157,7 +157,7 @@ TrueToneCap / 真色截图 自身以 Apache License 2.0 发布，见 [LICENSE](.
 | 产物 | 表达式 |
 |---|---|
 | `avifenc.exe` | `BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear AND IJG AND MIT AND Zlib AND libpng-2.0 AND LicenseRef-AOM-Standard-Patent-License-1.0` |
-| `cjpegli.exe` | `BSD-3-Clause AND IJG AND MIT AND Zlib AND libpng-2.0 AND Apache-2.0 AND LicenseRef-Google-BSD-plus-Patents` |
+| `cjpegli.exe` | `BSD-3-Clause AND MIT AND Zlib AND Apache-2.0 AND LicenseRef-Google-BSD-plus-Patents` |
 | `ttc_jpegli.dll` | `BSD-3-Clause AND Apache-2.0 AND MIT AND Zlib AND LicenseRef-Google-BSD-plus-Patents` |
 | `cjxl.exe` | `BSD-3-Clause AND IJG AND MIT AND Zlib AND libpng-2.0 AND Apache-2.0 AND LicenseRef-Google-BSD-plus-Patents` |
 | `cwebp.exe` | `BSD-3-Clause AND LicenseRef-Google-WebM-Patent-Grant` |
