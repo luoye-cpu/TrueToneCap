@@ -32,6 +32,10 @@ public static class OcrServiceTests
         Preprocess_WindowsOcr_SmallUpscale_NoThreshold();
         Preprocess_WindowsOcr_LargeNoScale();
 
+        // ── OCR 内存优先级 ──
+        Console.WriteLine("\n── OcrMemoryPriority ──");
+        OcrMemoryPriority_LowAndRestore();
+
         // ── 视觉行合并 / 中文空格 ──
         Console.WriteLine("\n── OcrLineComposer ──");
         OcrLineComposerTests.Run(Assert);
@@ -52,6 +56,40 @@ public static class OcrServiceTests
         TestSummary.Report("--ocr-tests", _passed, _failed);
         Console.WriteLine($"══════════════════════════════════════\n");
         return _failed > 0 ? 1 : 0;
+    }
+
+    // ═══════════════════════════════════════
+    //  OcrMemoryPriority
+    // ═══════════════════════════════════════
+    static void OcrMemoryPriority_LowAndRestore()
+    {
+        var before = OcrMemoryPriority.CurrentPriority;
+        if (before == 0)
+        {
+            Assert("OCR 内存优先级：当前系统支持 ProcessMemoryPriority（不支持则跳过）", true);
+            return;
+        }
+
+        using (var scope = OcrMemoryPriority.EnterLow())
+        {
+            Assert("OCR 识别作用域内进程内存优先级为 LOW",
+                scope is not null && OcrMemoryPriority.CurrentPriority == OcrMemoryPriority.Low,
+                $"before={before}, now={OcrMemoryPriority.CurrentPriority}");
+        }
+
+        Assert("OCR 结束后恢复进入前的内存优先级",
+            OcrMemoryPriority.CurrentPriority == before,
+            $"before={before}, now={OcrMemoryPriority.CurrentPriority}");
+
+        // 嵌套作用域只能恢复一次，避免外层还没结束时被内层提前恢复。
+        using (var outer = OcrMemoryPriority.EnterLow())
+        using (var inner = OcrMemoryPriority.EnterLow())
+        {
+            Assert("OCR 内存优先级嵌套保持 LOW",
+                outer is not null && inner is not null
+                && OcrMemoryPriority.CurrentPriority == OcrMemoryPriority.Low);
+        }
+        Assert("OCR 内存优先级嵌套退出后恢复", OcrMemoryPriority.CurrentPriority == before);
     }
 
     // ═══════════════════════════════════════

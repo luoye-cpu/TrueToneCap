@@ -502,6 +502,9 @@ public static class MultiOcrService
         {
             await s_ocrGate.WaitAsync(ct).ConfigureAwait(false);
             acquired = true;
+            // OCR 的 ONNX 会话/张量池按“低内存优先级”缺页：系统内存吃紧时优先回收，
+            // 识别结束立即恢复 NORMAL，不把截图/预览页一起降级。
+            using var memoryPriority = OcrMemoryPriority.EnterLow();
             // 从进入识别到交回结果都算"在用"，空闲计时不能从请求开始时算。
             Interlocked.Exchange(ref s_lastOcrUseTick, Environment.TickCount64);
             return await RecognizeCoreAsync(bgra, w, h, lang, ct).ConfigureAwait(false);

@@ -16,15 +16,17 @@
 ---
 
 
-## [未发布] — 捕获超时修复、OCR 空闲卸载阈值放宽、截屏黄框常驻修复、全量依赖升级与原生工具收尾
+## [0.3.21] — 2026-12-02：OCR 低内存优先级、捕获会话修复、全量依赖升级与原生工具收尾
 
-- **全量依赖升级**：.NET 11 GA（SDK `11.0.100`，关闭 `allowPrerelease`）、依赖注入与 `System.Drawing.Common` `11.0.0`、Windows App SDK `2.7.0`、WinML `2.5.103`。随包原生工具同步升级：`cwebp` `1.6.0`（修复 1.5.0 的 `-mt` 无损结果不确定回归）、`cjxl` `0.13.0`、`avifenc` 重建为 libavif `1.4.2` + aom `3.15.3` + SVT-AV1 `4.3.0` + zlib `1.4`（libpng 保持 `1.6.59`）。`tools-manifest.json` 版本与 SHA256 已回填，原生能力矩阵实测不变。
+- **OCR 低内存优先级**：OCR 识别作用域内把当前进程内存优先级降到 `MEMORY_PRIORITY_LOW`，识别结束立即恢复 `NORMAL`。OCR 的 ONNX 会话/张量池仍保留 30 分钟以避免反复冷启动，但系统内存吃紧时这部分页会优先被回收，不再和截图/预览管线抢内存；API 不可用时静默保持默认优先级，不影响 OCR 主流程。
+- **全量依赖升级**：.NET 11 GA（SDK `11.0.100`，关闭 `allowPrerelease`）、依赖注入与 `System.Drawing.Common` `11.0.0`、Windows App SDK `2.7.0`、WinML `2.5.103`。随包原生工具同步升级：`cwebp` `1.6.0`（修复 1.5.0 的 `-mt` 无损结果不确定回归）、`cjxl` `0.13.0`、`avifenc` 重建为 libavif `1.4.2` + aom `3.15.3` + SVT-AV1 `4.3.1` + zlib `1.4`（libpng 保持 `1.6.59`）。`tools-manifest.json` 版本与 SHA256 已回填，原生能力矩阵实测不变。
 - **原生工具收尾**：`avifenc` 的 SVT-AV1 从 `4.3.0` 升到 `4.3.1`（静图 preset 5–9 CPU 约降 5–10%，输出与 4.3.0 逐字节一致；替换源码树后必须 clean rebuild，否则旧对象 ABI 不一致会在 `--codec svt` 崩溃）；`deflate.dll` 从 libdeflate `1.26` 升到 `1.27`；`cjpegli.exe` 与 `ttc_jpegli.dll` 按 google/jpegli HEAD `c7d342c` 同树重建，逐字节对照门禁 15/15 通过，二进制仍不含 libpng/libjpeg-turbo 版本串。三件均已回填清单。
-- **验证**：Release 构建 0 警告 / 0 错误；全量 8 套件 **3020 断言通过 / 0 失败**；`--avif-caps` 实测 LibAom 420/422/444 + 8/10/12-bit、SvtAv1 420/≤10-bit 与声明一致；cwebp / cjxl / avifenc 冒烟全部成功。外部判据通过色度旋钮、参数扫描、色域深度、Ramp、CICP、JPEG ICC 回读、ICC 矩阵、AV1C、审计回环、自产 ICC lcms2 读回与 NVENC 矩阵/摆幅；2 处未判（ICC ProfileID 候选无 ProfileID、TIFF/PNG 外部裁判缺 numpy），未计为通过。测试宿主的 native/ 曾留旧版 ttc_jpegli.dll，已删除所有与 Resources 哈希不一致的陈旧副本后重跑，第二轮才真正加载新 DLL。
+- **验证**：Release 构建 0 警告 / 0 错误；全量 8 套件 **3024 断言通过 / 0 失败**（OCR 套件 78 通过，含 4 条内存优先级判据）；`--avif-caps` 实测 LibAom 420/422/444 + 8/10/12-bit、SvtAv1 420/≤10-bit 与声明一致；cwebp / cjxl / avifenc 冒烟全部成功。外部判据通过色度旋钮、参数扫描、色域深度、Ramp、CICP、JPEG ICC 回读、ICC 矩阵、AV1C、审计回环、自产 ICC lcms2 读回与 NVENC 矩阵/摆幅；2 处未判（ICC ProfileID 候选无 ProfileID、TIFF/PNG 外部裁判缺 numpy），未计为通过。测试宿主的 native/ 曾留旧版 ttc_jpegli.dll，已删除所有与 Resources 哈希不一致的陈旧副本后重跑，第二轮才真正加载新 DLL。
 
 - **捕获超时修复**：空闲 20 秒回收后再截图，SDR 会话可能因驱动收回 4K 帧池而永久不再投帧，旧实现无条件复用该会话 ⇒ 之后每次截图都等满 3 秒并失败，只能重启。现在复用前判定存活状态，失帧/被系统关闭的会话淘汰重建；空闲恢复后的首帧只探测 500ms，失败即重建重试（单屏与多屏拼接同口径，HDR 同步）。同时移除空闲回收里的 DXGI Trim —— 它与「保留 4K 帧池」互斥。详见 `docs/reviews/capture/wgc-idle-dead-pool-2026-11-30.md`。
 - **OCR 冷启动延迟**：默认空闲卸载阈值从 300 秒延长到 1800 秒。DirectML 重新加载后首次推理需要重新编译内核；同机基准热态约 1.1 秒，重新加载后的首次约 5.5 秒。5 分钟阈值会让隔几分钟用一次 OCR 的用户每次都重付 6–7 秒，30 分钟仍可在长时间闲置后回收约 2.3–2.5GB 的 Onnx 会话。
 - **屏幕四边常驻黄色边框**：`IsBorderRequired=false` 在用户未授权时不会抛异常，而是被系统**静默忽略**，旧实现的 `catch { }` 看不出来。0.3.19 每次空闲都 Dispose 会话，所以最多闪一下；0.3.20 改为保留 4K 帧池后，一条在创建时没拿到无边框的会话会让黄色捕获边框一直挂到进程退出。现在每条会话记录「无边框是否真的生效」，设置失败落日志；空闲回收销毁仍带边框的会话；许可翻转为允许时淘汰旧会话重建（改已启动会话的属性可能被系统忽略）。详见 `docs/reviews/capture/wgc-borderless-yellow-frame-2026-12-01.md`。
+- **版本坐标**：`Directory.Build.props` 三行、`Package.appxmanifest` 的 `Identity/@Version`、README 徽章统一为 `0.3.21` / `0.3.21.0`。
 
 ## [0.3.20] — 2026-11-28：大幅度优化内存与 CPU 性能、OCR 与翻译
 
