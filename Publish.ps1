@@ -439,10 +439,13 @@ if ($FrameworkDependent -or $Trim) {
         Write-Host "   🐢 ReadyToRun 已禁用（裁剪模式下强制；R2R 会把裁掉的体积以原生码加回，抵消收益）" -ForegroundColor DarkGray
     }
 } elseif (-not $NoReadyToRun) {
-    $extraArgs += "-p:PublishReadyToRun=true"
-    $extraArgs += "-p:PublishReadyToRunComposite=true"
-    Write-Host "   ⚡ ReadyToRun 已启用 (复合映像)"
+    # R2R 默认值由 App.csproj 持有，restore 阶段才能拉到运行时包。
+    # 这里不再用命令行全局属性覆盖：全局属性会传播到 Core，触发 NuGet 重写
+    # Core 的 project.assets.json，在 obj junction 上撞 "文件已存在"（2026-12-02 实测）。
+    Write-Host "   ⚡ ReadyToRun 已启用 (复合映像，由 App.csproj 默认开启)"
 } else {
+    $extraArgs += "-p:PublishReadyToRun=false"
+    $extraArgs += "-p:PublishReadyToRunComposite=false"
     Write-Host "   🐢 ReadyToRun 已禁用 (纯 JIT)"
 }
 

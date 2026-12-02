@@ -7,6 +7,11 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <!-- ⚠️ 这两个 true 是【默认值】，可被下面的 TtcFrameworkDependent 覆盖 —— 见该开关的注释。 -->
     <SelfContained Condition="'$(TtcFrameworkDependent)' != 'true'">true</SelfContained>
+    <!-- ReadyToRun 默认开启：必须在 restore 阶段就让 NuGet 解析对应运行时包，
+         否则 publish 在 no-restore 模式下会报 NETSDK1094（.NET 11 实测）。
+         框架依赖模式由下方条件组强制关闭；Publish.ps1 -NoReadyToRun 仍可覆盖。 -->
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishReadyToRunComposite>true</PublishReadyToRunComposite>
     <!-- <Platform> 会影响输出路径，故在项目内声明（原仓库仅有 App 与 LogViewer 声明） -->
     <Platform>x64</Platform>
     <RootNamespace>TrueToneCap.App</RootNamespace>
