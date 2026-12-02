@@ -32,6 +32,9 @@ public sealed partial class MainWindow : Window
 {
     private AppSettingsData _settings => AppServices.Settings.Current;
     private TrayIconManager? _trayIcon;
+
+    /// <summary>托盘入口是否真的挂上 —— 自动启动时若为 false，必须显示窗口，避免无入口孤儿进程。</summary>
+    public bool IsTrayIconRegistered => _trayIcon is { IconRegistered: true };
     // 顺序就是 AppSettingsData.FormatIndex 的持久化契约（见 Core 的 FormatOrder）。
     // 2026-09-26：这里【不再携带标签】—— 标签只有 LocaleManager.GetFormatLabel 一个来源。
     // 过去这张表带一份中文 Label、本地化时又另抄一份 7 项数组，两份都能改、改一份就错位

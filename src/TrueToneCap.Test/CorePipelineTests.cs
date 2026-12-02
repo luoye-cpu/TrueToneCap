@@ -140,6 +140,7 @@ public static class CorePipelineTests
         Test_LlmConfig_InjectsYoudaoCredentials();
         Test_StartupManager_ReadHandlesQuotedCommand();
         Test_StartupManager_PackagedUsesStartupTask();
+        Test_Startup_StartupTaskLaunchIsSilent();
         Test_OcrPreviewTranslation_CancellationAndSnapshot();
         Test_LogDirectory_PackagedBranch();
         Test_SpdxHeaders_OwnSourceFilesAreStamped();
@@ -9189,6 +9190,49 @@ public static class CorePipelineTests
         // 读端也必须分支：只改写端会导致"界面显示已禁用、实际已启用"（或反之）这种谎报
         var getter = text.Contains("Packaged") && text.Contains("IsEnabledPackaged");
         Assert("StartupManager: 读端也走打包分支（否则界面与实际状态相反）", getter);
+    }
+
+    /// <summary>
+    /// MSIX startupTask 拉起时必须走静默路径：不 Activate 主窗口，只把窗口缩到托盘。
+    /// <para>为什么单列一条：startupTask 激活**不会**附带 <c>--autostart</c>。只解析命令行时，
+    /// 打包形态会被当成普通启动 ⇒ <c>window.Activate()</c> 执行 ⇒ 开机弹窗。这条把
+    /// "读 AppLifecycle 原始激活类型"与"两路归一到 isAutostart"同时钉住。</para>
+    /// </summary>
+    static void Test_Startup_StartupTaskLaunchIsSilent()
+    {
+        var appPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "App.xaml.cs"));
+        var mwPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "MainWindow.xaml.cs"));
+        var manifestPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Package.appxmanifest"));
+        if (appPath is null || mwPath is null || manifestPath is null)
+        { Skip("StartupTask 静默启动", "未找到 App.xaml.cs / MainWindow.xaml.cs / Package.appxmanifest"); return; }
+
+        var app = StripLineComments(File.ReadAllText(appPath));
+        var mw = StripLineComments(File.ReadAllText(mwPath));
+        var manifest = File.ReadAllText(manifestPath);
+
+        Assert("App: 读取 AppLifecycle 原始激活类型",
+            app.Contains("GetActivatedEventArgs"));
+        Assert("App: 识别 ExtendedActivationKind.StartupTask",
+            app.Contains("ExtendedActivationKind.StartupTask"));
+        Assert("App: --autostart 与 StartupTask 两路归一到 isAutostart",
+            Regex.IsMatch(app, @"isAutostart\s*=\s*hasAutostartArg\s*\|\|\s*isStartupTask"));
+        Assert("App: 只在非自动启动分支 Activate 主窗口",
+            Regex.IsMatch(app, @"if\s*\(\s*!\s*isAutostart\s*\)[\s\S]{0,400}window\.Activate\s*\(\s*\)"));
+        Assert("MainWindow: 自动启动且托盘已注册时隐藏窗口",
+            Regex.IsMatch(mw, @"if\s*\(\s*isAutostart\s*&&\s*_trayIcon\.IconRegistered\s*\)[\s\S]{0,120}MinimizeToTray\s*\("));
+        Assert("MainWindow: 暴露托盘注册状态供 App 兜底", mw.Contains("IsTrayIconRegistered"));
+        Assert("App: 自动启动但托盘注册失败时必须显示窗口（否则是无入口孤儿进程）",
+            Regex.IsMatch(app, @"else\s+if\s*\(\s*!\s*window\.IsTrayIconRegistered\s*\)[\s\S]{0,300}window\.Activate\s*\(\s*\)"));
+
+        // WinUI 3 的 startupTask 扩展不能带 Executable/EntryPoint：UWP 时代属性会让
+        // 登录时拉起却不进 OnLaunched（见 microsoft-ui-xaml#8236）。这条防止回退。
+        var startupExt = Regex.Match(manifest,
+            @"<uap5:Extension\s+Category=""windows\.startupTask""[^>]*>");
+        Assert("清单: 声明了 startupTask 扩展", startupExt.Success);
+        Assert("清单: startupTask 扩展不带 Executable/EntryPoint（WinUI 3 会因此启动异常）",
+            startupExt.Success
+            && !startupExt.Value.Contains("Executable=", StringComparison.OrdinalIgnoreCase)
+            && !startupExt.Value.Contains("EntryPoint=", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>

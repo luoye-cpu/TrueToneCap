@@ -82,10 +82,10 @@
              ⚠️ 未打包时 StartupManager 写 HKCU\...\Run；但在 MSIX 沙箱内 HKCU 写入被重定向到
                 包专属 hive，那条 Run 项【对系统启动无效】。打包形态必须走下面的 startupTask。
              代码侧对应 StartupTask.GetAsync("TrueToneCapStartup")（见 StartupManager 的打包分支）。
-             Enabled="false" = 默认不勾选，由用户在 设置→应用→启动 或应用内开关里启用。 -->
-        <uap5:Extension Category="windows.startupTask"
-                        Executable="TrueToneCap.exe"
-                        EntryPoint="Windows.FullTrustApplication">
+             Enabled="false" = 默认不勾选，由用户在 设置→应用→启动 或应用内开关里启用。
+             ⚠️ 不要给 uap5:Extension 加 Executable / EntryPoint：WinUI 3 的启动激活会被这两个
+                UWP 时代属性破坏（应用在登录时被拉起却不进 OnLaunched / 不显示窗口）。 -->
+        <uap5:Extension Category="windows.startupTask">
           <uap5:StartupTask
             TaskId="TrueToneCapStartup"
             Enabled="false"

@@ -16,6 +16,11 @@
 ---
 
 
+## [未发布]
+
+- **开机自启动改为后台静默**：MSIX `startupTask` 拉起时不再弹出主窗口。此前只识别 `--autostart` 命令行参数，而系统 startupTask 激活不会附带该参数，导致打包形态被当成普通启动并执行 `window.Activate()`；现在同时读取 `AppLifecycle` 的 `ExtendedActivationKind.StartupTask`，两路统一走“只创建窗口、不激活，托盘图标注册成功后隐藏到托盘”。同时移除 `startupTask` 扩展上的 `Executable` / `EntryPoint` —— WinUI 3 会因这两个 UWP 时代属性在登录时拉起却不进 `OnLaunched`（microsoft-ui-xaml#8236）。
+- **验证**：Release 构建 0 警告 / 0 错误；全量 8 套件 **3033 断言通过 / 0 失败**（新增 9 条静默启动判据）。
+
 ## [0.3.21] — 2026-12-02：OCR 低内存优先级、捕获会话修复、全量依赖升级与原生工具收尾
 
 - **OCR 低内存优先级**：OCR 识别作用域内把当前进程内存优先级降到 `MEMORY_PRIORITY_LOW`，识别结束立即恢复 `NORMAL`。OCR 的 ONNX 会话/张量池仍保留 30 分钟以避免反复冷启动，但系统内存吃紧时这部分页会优先被回收，不再和截图/预览管线抢内存；API 不可用时静默保持默认优先级，不影响 OCR 主流程。

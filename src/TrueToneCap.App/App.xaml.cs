@@ -416,6 +416,28 @@ public partial class App : Application
         return AppThemeMode.Default;
     }
 
+    /// <summary>
+    /// 判断本次进程是否由 MSIX 清单的 startupTask 拉起。
+    /// <para>startupTask 激活不会附带 <c>--autostart</c>；只靠命令行会把打包形态误判为普通启动，
+    /// 从而 Activate 主窗口（开机弹窗）。AppLifecycle 的原始激活类型是唯一可靠信号。</para>
+    /// </summary>
+    private static bool IsStartupTaskActivation()
+    {
+        try
+        {
+            var activation = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
+            bool isStartupTask = activation.Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.StartupTask;
+            LogService.Debug("App", $"AppLifecycle 激活类型: {activation.Kind}");
+            return isStartupTask;
+        }
+        catch (Exception ex)
+        {
+            // 未打包/旧系统上取不到激活信息时按普通启动处理，不能因为探测失败把应用藏起来。
+            LogService.Warn("App", $"读取 AppLifecycle 激活类型失败，按普通启动处理: {ex.Message}");
+            return false;
+        }
+    }
+
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         // 提升进程优先级以减少截图延迟
@@ -432,9 +454,15 @@ public partial class App : Application
         // ── 使用构造函数中已设置的 _currentTheme（RequestedTheme 已在此之前设置）──
         var initTheme = _currentTheme;
 
-        // ── 解析命令行参数 ──
-        bool isAutostart = Environment.GetCommandLineArgs().Any(a =>
+        // ── 解析启动来源 ──
+        // 未打包（绿色包）由 HKCU Run 传入 --autostart；打包（MSIX）由清单 startupTask
+        // 激活，系统不会附加 --autostart，必须读 AppLifecycle 的原始激活类型。
+        // 两条路径都归一到 isAutostart：只创建窗口、不 Activate，由 MainWindow 缩到托盘。
+        bool hasAutostartArg = Environment.GetCommandLineArgs().Any(a =>
             a.Equals("--autostart", StringComparison.OrdinalIgnoreCase));
+        bool isStartupTask = IsStartupTaskActivation();
+        bool isAutostart = hasAutostartArg || isStartupTask;
+        LogService.Info("App", $"启动来源: --autostart={hasAutostartArg}, StartupTask={isStartupTask}");
 
         var window = new MainWindow(isAutostart);
         LogService.Info("App", $"主窗口已创建, 自动启动={isAutostart}");
@@ -583,7 +611,20 @@ public partial class App : Application
                 });
             }
         }
-        // 开机启动：不显示窗口，由 MainWindow 构造函数中自动缩放到托盘
-        LogService.Info("App", isAutostart ? "开机自启动模式，不显示窗口" : "窗口已激活");
+        // 开机启动：托盘图标注册成功才隐藏；注册失败必须显示窗口，
+        // 否则进程还在、却没有任务栏/托盘入口，用户只能去任务管理器结束它。
+        else if (!window.IsTrayIconRegistered)
+        {
+            try
+            {
+                window.AppWindow.Resize(new Windows.Graphics.SizeInt32(1260, 840));
+            }
+            catch { }
+            window.Activate();
+            LogService.Warn("App", "开机自启动时托盘图标注册失败，已显示主窗口以避免无入口进程");
+        }
+        LogService.Info("App", !isAutostart
+            ? "窗口已激活"
+            : window.IsTrayIconRegistered ? "开机自启动模式，已隐藏到托盘" : "开机自启动模式，托盘不可用，窗口已显示");
     }
 }
