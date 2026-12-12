@@ -16,6 +16,15 @@
 ---
 
 
+## [0.3.23] — 2026-12-13：LLM 端点即时生效与 Gemini 路径修复（商店重发）
+
+- **LLM 设置即时生效**：端点、密钥、模型、协议四项输入时即同步运行时快照，500ms 去抖落盘，失焦立即落盘；不再出现“界面已换新网关、翻译仍请求旧端点”的 404。
+- **Gemini 路径归一化**：原生地址先剥离 `/v1`、`/v1beta`、`/v1alpha` 再补 `/v1beta`，`/v1` 基址不再拼成 `/v1/v1beta`；从 Chat/Responses/Anthropic 完整地址切换也能正确重建。
+- **响应解析补齐**：Responses 跳过 reasoning 块、Anthropic 跳过 thinking 块取正文；模型发现 `/models` 与 `generateContent` 同口径。
+- **验证**：Release 构建 0 警告 / 0 错误；8 套件 **3146 通过 / 0 失败 / 1 跳过**（单元 2369、色彩 291、编码 23、服务 4、OCR 78、QR 47、格式 52、可用性 282）。
+- **发布口径**：GitHub `v0.3.22` 资产已用同一提交替换；商店因 0.3.22 已上架，修复正式收口为 `0.3.23.0` 新提交。
+- **版本坐标**：`Directory.Build.props` 三行、`Package.appxmanifest` 的 `Identity/@Version`、README 徽章统一为 `0.3.23` / `0.3.23.0`。
+
 ## [0.3.22] — 2026-12-12：LLM 多协议与模型拉取、AVIF 16-bit 双 recipe、性能与资源档位
 
 - **LLM 接入协议与模型发现**：翻译/视觉 LLM 新增 API 类型（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini generateContent）。端点可填 Base URL、`/v1` 或完整请求地址，切换供应商时自动带对应协议；支持从上游 `/models` 自动拉取模型列表并回填下拉，失败时保留手填模型与静态预设，不静默改写配置。老配置按端点主机推断协议，Anthropic/Gemini 的旧兼容地址仍按 OpenAI Chat 处理；本机 `http://127.0.0.1:7777/v1` 实测返回 16 个模型。
