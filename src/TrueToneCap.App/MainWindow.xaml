@@ -658,12 +658,13 @@
                                 <Grid ColumnDefinitions="100,*"><TextBlock Text="API 端点" VerticalAlignment="Center"/>
                                     <TextBox x:Name="LlmEndpointTxt" Grid.Column="1"
                                              PlaceholderText="https://api.openai.com/v1"
+                                             TextChanged="OnLlmConfigTextChanged"
                                              LostFocus="OnLlmEndpointLostFocus"/>
                                 </Grid>
                                 <TextBlock FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" TextWrapping="Wrap"
                                            Text="可填 Base URL、/v1 或完整请求地址；Ollama 填 http://127.0.0.1:11434/v1，LM Studio / one-api 等兼容网关填其 OpenAI 兼容地址。"/>
                                 <Grid ColumnDefinitions="100,*"><TextBlock Text="API 密钥" VerticalAlignment="Center"/>
-                                    <TextBox x:Name="LlmApiKeyTxt" Grid.Column="1" PlaceholderText="sk-..." LostFocus="OnLlmApiKeyLostFocus"/>
+                                    <TextBox x:Name="LlmApiKeyTxt" Grid.Column="1" PlaceholderText="sk-..." TextChanged="OnLlmConfigTextChanged" LostFocus="OnLlmApiKeyLostFocus"/>
                                 </Grid>
                                 <Grid ColumnDefinitions="100,*,Auto"><TextBlock Text="模型" VerticalAlignment="Center"/>
                                     <ComboBox x:Name="LlmModelCbo" Grid.Column="1" SelectionChanged="OnLlmModelChanged">
@@ -731,7 +732,7 @@
                                 <TextBlock x:Name="LlmModelStatusTxt" FontSize="11"
                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                            TextWrapping="Wrap"/>
-                                <Grid ColumnDefinitions="100,*"><TextBlock Text="自定义模型" VerticalAlignment="Center"/><TextBox x:Name="LlmModelTxt" Grid.Column="1" PlaceholderText="deepseek-flash"/></Grid>
+                                <Grid ColumnDefinitions="100,*"><TextBlock Text="自定义模型" VerticalAlignment="Center"/><TextBox x:Name="LlmModelTxt" Grid.Column="1" PlaceholderText="deepseek-flash" TextChanged="OnLlmConfigTextChanged" LostFocus="OnLlmModelTextLostFocus"/></Grid>
                                 <Grid ColumnDefinitions="100,*"><TextBlock Text="提示词" VerticalAlignment="Top" Margin="0,6,0,0"/><TextBox x:Name="LlmPromptTxt" Grid.Column="1" PlaceholderText="留空使用默认提示词；自定义只影响风格和术语" AcceptsReturn="True" Height="52" TextWrapping="Wrap"/></Grid>
                             </StackPanel>
                         </Border>

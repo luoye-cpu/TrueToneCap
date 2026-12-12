@@ -122,10 +122,12 @@ public static class LlmApiProtocol
                     int modelPath = b.IndexOf("/models/", StringComparison.OrdinalIgnoreCase);
                     if (modelPath >= 0) b = b[..modelPath];
                 }
-                b = StripSuffixes(b, "/models");
-                if (!b.EndsWith("/v1beta", StringComparison.OrdinalIgnoreCase))
-                    b += "/v1beta";
-                return b + "/models/" + Uri.EscapeDataString(StripModelsPrefix(model))
+                // 兼容从其它协议地址直接切换：先把 OpenAI/Anthropic 的请求后缀去掉，
+                // 再去掉 /v1、/v1beta，最后统一补 Gemini 的 /v1beta。
+                // 否则 http://host/v1 会被拼成 /v1/v1beta/...，网关直接 404。
+                b = StripSuffixes(b, "/chat/completions", "/responses", "/messages", "/models");
+                b = StripGeminiVersion(b);
+                return b + "/v1beta/models/" + Uri.EscapeDataString(StripModelsPrefix(model))
                     + ":generateContent";
         }
 
@@ -156,9 +158,9 @@ public static class LlmApiProtocol
                     : b + "/v1/models";
 
             case LlmApiType.Gemini:
-                return b.EndsWith("/v1beta", StringComparison.OrdinalIgnoreCase)
-                    ? b + "/models"
-                    : b + "/v1beta/models";
+                // 与 RequestUrl 同口径：/v1 基址不能拼成 /v1/v1beta/models。
+                b = StripGeminiVersion(b);
+                return b + "/v1beta/models";
 
             default:
                 // OpenAI 官方根地址没有 /v1；其余兼容网关通常自己带 /v1 或自定义前缀。
@@ -386,6 +388,10 @@ public static class LlmApiProtocol
         }
         return endpoint;
     }
+
+    /// <summary>Gemini 原生路径只保留一个版本段；兼容网关常把 Base URL 写成 /v1。</summary>
+    private static string StripGeminiVersion(string endpoint) =>
+        StripSuffixes(endpoint, "/v1beta", "/v1alpha", "/v1");
 
     private static string StripModelsPrefix(string? model)
     {

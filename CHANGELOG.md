@@ -19,6 +19,7 @@
 ## [0.3.22] — 2026-12-12：LLM 多协议与模型拉取、AVIF 16-bit 双 recipe、性能与资源档位
 
 - **LLM 接入协议与模型发现**：翻译/视觉 LLM 新增 API 类型（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini generateContent）。端点可填 Base URL、`/v1` 或完整请求地址，切换供应商时自动带对应协议；支持从上游 `/models` 自动拉取模型列表并回填下拉，失败时保留手填模型与静态预设，不静默改写配置。老配置按端点主机推断协议，Anthropic/Gemini 的旧兼容地址仍按 OpenAI Chat 处理；本机 `http://127.0.0.1:7777/v1` 实测返回 16 个模型。
+- **LLM 端点即时生效与 Gemini 路径修复**：端点、密钥、模型、协议四项现在输入时即同步运行时快照，500ms 去抖落盘，失焦立即落盘；不再出现“界面已换新网关、翻译仍请求旧端点”的 404。Gemini 原生地址会先剥离 `/v1`、`/v1beta`、`/v1alpha` 再补 `/v1beta`，`/v1` 基址不再拼成 `/v1/v1beta`；从 Chat/Responses/Anthropic 完整地址切换也能正确重建。Responses 跳过 reasoning 块、Anthropic 跳过 thinking 块取正文。
 - **AVIF 16-bit 双 recipe**：AVIF 16-bit 仍走 AVIF 1.2 Sample Transform，但新增独立「16-bit 扩展」下拉。默认 `12+4`（12-bit 主图 + 4-bit 残差；主图 AV1 Profile 2），可选 `8+8`（8-bit 主图 + 8-bit 残差；主图 Profile 随色度：4:2:0=Main/0、4:4:4=High/1、4:2:2=Professional/2；旧 8-bit 解码器兼容）。输入始终是 16-bit PNG，两个 recipe 都不降低源精度；位深选 16 时才显示该行，增益图档仍按 12-bit 上限收口。
 - **捕获链按需取帧**：静默截图不再为 JPEG/JXL/PNG/WebP/TIFF 白取 4K GPU 快照（约 33MB CopyResource），只在 AVIF 8-bit SDR 直通时取；SDR 整帧回读延后到 HDR 未成帧时，HDR 成功则直接跳过（4K 约省 19ms + 33MB 缓冲）。`TTC_NO_FLOAT16=1` 兜底实测 4K 文件正常落盘，端到端 353ms。
 - **HDR PQ 一趟完成**：PNG/AVIF/JXL/TIFF 的 HDR 出口把 scRGB→色域矩阵→PQ→BGRA16 大端打包合进同一趟，去掉 4K 下 63MB `ushort[]` 中转与一次全帧读；峰值码值在同趟统计。新增 17×9/300×200 逐字节 parity 测试，覆盖 10/12/16-bit 与 sRGB/BT2020/AdobeRGB，全部与旧两趟一致。

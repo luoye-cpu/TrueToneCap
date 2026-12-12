@@ -154,13 +154,7 @@ public sealed partial class MainWindow : Window
             LlmModelTxt.Text = model;
             // 提供商切换要立即写进运行时快照：用户在设置页切完就按热键时，
             // MainWindow 构造 LlmConfig 读的是 _settings，不是控件。
-            if (_uiReady && _settings is not null)
-            {
-                _settings.LlmEndpoint = endpoint;
-                _settings.LlmApiType = CurrentLlmApiType();
-                _settings.LlmModel = model;
-                SaveSettingsQuiet();
-            }
+            PersistLlmUiToSettings();
             if (_uiReady) _ = RefreshLlmModelsAsync(model, force: true);
         }
     }
@@ -171,12 +165,34 @@ public sealed partial class MainWindow : Window
         if (tag != null && tag != "custom")
         {
             LlmModelTxt.Text = tag;
-            if (_uiReady && _settings is not null)
-            {
-                _settings.LlmModel = tag;
-                SaveSettingsQuiet();
-            }
+            PersistLlmUiToSettings();
         }
+    }
+
+    /// <summary>
+    /// 把 LLM 四格（端点/密钥/模型/协议）一起写进运行时快照。
+    /// <para>只写其中一个字段不够：用户通常是“改端点 → 选协议 → 点拉取/截图”，
+    /// 若端点失焦只刷新不落 _settings，翻译仍打旧端点；日志里会看到旧地址的 404。</para>
+    /// </summary>
+    private void PersistLlmUiToSettings()
+    {
+        if (!_uiReady || _settings is null) return;
+        SyncLlmUiToSettings(scheduleSave: false);
+        SaveSettingsQuiet();
+    }
+
+    /// <summary>
+    /// 同步运行时快照，并用 500ms 去抖落盘。热键截图可能发生在输入框仍聚焦时，
+    /// 不能等 LostFocus 才让翻译读到新端点/密钥/模型。
+    /// </summary>
+    private void SyncLlmUiToSettings(bool scheduleSave = true)
+    {
+        if (!_uiReady || _settings is null) return;
+        _settings.LlmEndpoint = LlmEndpointTxt.Text.Trim();
+        _settings.LlmApiKey = LlmApiKeyTxt.Text.Trim();
+        _settings.LlmModel = LlmModelTxt.Text.Trim();
+        _settings.LlmApiType = CurrentLlmApiType();
+        if (scheduleSave) ScheduleSettingsSave();
     }
 
     // ═══ LLM 接入协议与模型发现 ═══
@@ -212,22 +228,30 @@ public sealed partial class MainWindow : Window
     {
         UpdateLlmEndpointPlaceholder();
         if (!_uiReady || _suppressLlmModelAutoFetch) return;
-        if (_settings is not null)
-        {
-            _settings.LlmApiType = CurrentLlmApiType();
-            SaveSettingsQuiet();
-        }
+        PersistLlmUiToSettings();
         _ = RefreshLlmModelsAsync(LlmModelTxt?.Text, force: true);
     }
 
     private void OnLlmEndpointLostFocus(object sender, RoutedEventArgs e)
     {
+        PersistLlmUiToSettings();
         if (_uiReady) _ = RefreshLlmModelsAsync(LlmModelTxt?.Text);
     }
 
     private void OnLlmApiKeyLostFocus(object sender, RoutedEventArgs e)
     {
+        PersistLlmUiToSettings();
         if (_uiReady) _ = RefreshLlmModelsAsync(LlmModelTxt?.Text, force: true);
+    }
+
+    private void OnLlmModelTextLostFocus(object sender, RoutedEventArgs e)
+    {
+        PersistLlmUiToSettings();
+    }
+
+    private void OnLlmConfigTextChanged(object sender, TextChangedEventArgs e)
+    {
+        SyncLlmUiToSettings();
     }
 
     private void OnFetchLlmModelsClick(object sender, RoutedEventArgs e)

@@ -3460,6 +3460,34 @@ public static class CorePipelineTests
             + (ocrSettings is null ? "" : "\n" + File.ReadAllText(ocrSettings))
             + (settingsPartial is null ? "" : "\n" + File.ReadAllText(settingsPartial));
 
+        // ── ①b LLM 端点/密钥/自定义模型：失焦必须写回运行时快照 ──
+        // 只刷新模型列表不写 _settings 时，翻译仍打旧端点；日志表现就是“新地址配好了却 404”。
+        Assert("LlmEndpointTxt 必须有 LostFocus 接线",
+            xaml.Contains("x:Name=\"LlmEndpointTxt\"") && xaml.Contains("LostFocus=\"OnLlmEndpointLostFocus\""));
+        Assert("LlmApiKeyTxt 必须有 LostFocus 接线",
+            xaml.Contains("x:Name=\"LlmApiKeyTxt\"") && xaml.Contains("LostFocus=\"OnLlmApiKeyLostFocus\""));
+        Assert("LlmModelTxt 必须有 LostFocus 接线",
+            xaml.Contains("x:Name=\"LlmModelTxt\"") && xaml.Contains("LostFocus=\"OnLlmModelTextLostFocus\""));
+        Assert("LLM 端点/密钥/模型输入框必须在 TextChanged 时同步运行时快照",
+            xaml.Contains("x:Name=\"LlmEndpointTxt\"") && xaml.Contains("TextChanged=\"OnLlmConfigTextChanged\"")
+            && xaml.Contains("x:Name=\"LlmApiKeyTxt\"") && xaml.Contains("TextChanged=\"OnLlmConfigTextChanged\"")
+            && xaml.Contains("x:Name=\"LlmModelTxt\"") && xaml.Contains("TextChanged=\"OnLlmConfigTextChanged\""));
+        Assert("SyncLlmUiToSettings 把端点/密钥/模型/协议一起写进 _settings",
+            System.Text.RegularExpressions.Regex.IsMatch(handlerCode,
+                @"private void SyncLlmUiToSettings[\s\S]{0,900}?_settings\.LlmEndpoint[\s\S]{0,300}?_settings\.LlmApiKey[\s\S]{0,300}?_settings\.LlmModel[\s\S]{0,300}?_settings\.LlmApiType"),
+            "SyncLlmUiToSettings 没把四格一起写进 _settings");
+        Assert("PersistLlmUiToSettings 先同步再落盘",
+            System.Text.RegularExpressions.Regex.IsMatch(handlerCode,
+                @"private void PersistLlmUiToSettings[\s\S]{0,400}?SyncLlmUiToSettings\(scheduleSave: false\);[\s\S]{0,200}?SaveSettingsQuiet\(\);"),
+            "PersistLlmUiToSettings 没有先同步运行时快照");
+        Assert("端点/密钥/模型失焦处理器都调用同一快照写回",
+            System.Text.RegularExpressions.Regex.IsMatch(handlerCode,
+                @"private void OnLlmEndpointLostFocus[\s\S]{0,200}?PersistLlmUiToSettings\(\);")
+            && System.Text.RegularExpressions.Regex.IsMatch(handlerCode,
+                @"private void OnLlmApiKeyLostFocus[\s\S]{0,200}?PersistLlmUiToSettings\(\);")
+            && System.Text.RegularExpressions.Regex.IsMatch(handlerCode,
+                @"private void OnLlmModelTextLostFocus[\s\S]{0,200}?PersistLlmUiToSettings\(\);"));
+
         // ── ② 遍历层：XAML 里所有带设置类事件的命名控件，处理器必须有定义 ──
         //（防"接了事件但方法不存在"——那会编译失败，但 source 判据要在编译前就指出是谁。）
         var missing = new List<string>();
@@ -7422,6 +7450,18 @@ public static class CorePipelineTests
             LlmApiProtocol.RequestUrl("https://generativelanguage.googleapis.com", LlmApiProtocol.GeminiTag,
                 "gemini-3.8-flash") ==
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent");
+        Assert("Gemini 的 /v1 基址不叠加成 /v1/v1beta",
+            LlmApiProtocol.RequestUrl("http://127.0.0.1:7777/v1", LlmApiProtocol.GeminiTag,
+                "atomcode/glm5.3-flash") ==
+            "http://127.0.0.1:7777/v1beta/models/atomcode%2Fglm5.3-flash:generateContent");
+        Assert("Gemini 从 Chat 完整地址切换也重建",
+            LlmApiProtocol.RequestUrl("http://127.0.0.1:7777/v1/chat/completions",
+                LlmApiProtocol.GeminiTag, "m") ==
+            "http://127.0.0.1:7777/v1beta/models/m:generateContent");
+        Assert("Gemini 从 Responses 完整地址切换也重建",
+            LlmApiProtocol.RequestUrl("http://127.0.0.1:7777/v1/responses",
+                LlmApiProtocol.GeminiTag, "m") ==
+            "http://127.0.0.1:7777/v1beta/models/m:generateContent");
         Assert("完整 chat/completions 地址可反推 /models",
             LlmApiProtocol.ModelsUrl("http://127.0.0.1:7777/v1/chat/completions",
                 LlmApiProtocol.OpenAiChatTag) == "http://127.0.0.1:7777/v1/models");
@@ -7432,6 +7472,9 @@ public static class CorePipelineTests
             LlmApiProtocol.ModelsUrl("https://generativelanguage.googleapis.com/v1beta",
                 LlmApiProtocol.GeminiTag) ==
             "https://generativelanguage.googleapis.com/v1beta/models");
+        Assert("Gemini 的 /v1 基址 /models 不叠加成 /v1/v1beta",
+            LlmApiProtocol.ModelsUrl("http://127.0.0.1:7777/v1", LlmApiProtocol.GeminiTag) ==
+            "http://127.0.0.1:7777/v1beta/models");
 
         var messages = new[]
         {
@@ -7499,9 +7542,15 @@ public static class CorePipelineTests
         Assert("Responses 响应取 output_text",
             LlmApiProtocol.ExtractText(LlmApiProtocol.OpenAiResponsesTag,
                 """{"output":[{"content":[{"type":"output_text","text":"译"}]}]}""") == "译");
+        Assert("Responses 响应跳过 reasoning，只取 message 的 output_text",
+            LlmApiProtocol.ExtractText(LlmApiProtocol.OpenAiResponsesTag,
+                """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"思考"}]},{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}""") == "OK");
         Assert("Anthropic 响应拼接 text 块",
             LlmApiProtocol.ExtractText(LlmApiProtocol.AnthropicTag,
                 """{"content":[{"type":"text","text":"甲"},{"type":"text","text":"乙"}]}""") == "甲乙");
+        Assert("Anthropic 响应跳过 thinking 块",
+            LlmApiProtocol.ExtractText(LlmApiProtocol.AnthropicTag,
+                """{"content":[{"type":"thinking","thinking":"思考"},{"type":"text","text":"OK"}]}""") == "OK");
         Assert("Gemini 响应取 candidates[0].content.parts[].text",
             LlmApiProtocol.ExtractText(LlmApiProtocol.GeminiTag,
                 """{"candidates":[{"content":{"parts":[{"text":"丙"},{"text":"丁"}]}}]}""") == "丙丁");
