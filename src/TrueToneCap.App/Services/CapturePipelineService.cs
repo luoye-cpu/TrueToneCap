@@ -18,6 +18,12 @@ namespace TrueToneCap.App.Services;
 /// <summary>截图编码管线服务：ICC 色彩管理 + 格式编码 + 文件输出。</summary>
 public sealed class CapturePipelineService
 {
+    /// <summary>2026-12-05：编码并发闸门。队列上限（4）只限制“还能接几张”，
+    /// 不限制“同时有几个 4K 编码在跑”；每个编码可持有 126MB 私有像素，并行时峰值叠加。
+    /// 单路编码本身已经多核（颜色转换 Parallel + 编码器线程），串行化不拖慢单张，
+    /// 只把连拍从“4 路抢核/抢内存”变成“排队”。</summary>
+    private static readonly SemaphoreSlim s_encodeGate = new(1, 1);
+
     private readonly SettingsService _settings;
 
     // 审查 P2-6：降级 Toast 去重 —— 同一降级组合只弹一次（跨线程读写，volatile 与文件内既有模式一致）
@@ -232,6 +238,9 @@ public sealed class CapturePipelineService
         // ⇒ 改走软件"）属于自动协商的正常结果，不应以 Warning Toast 形式惊扰用户 ——
         // 只有用户亲手选了硬件编码器却用不了，才需要明确告知。
         bool avifAutoResolved = avifKind == AvifEncoderKind.Auto;
+        if (format == OutputFormat.AVIF)
+            LogService.Info("Pipeline",
+                $"AVIF 输入请求: 编码器={avifKind} 位深={s.BitDepthAvif} 16-bit配方={Avif16BitRecipePolicy.Normalize(s.Avif16BitRecipe)} 色度={s.ChromaAvif}");
         if (format == OutputFormat.AVIF && avifKind == AvifEncoderKind.Auto)
             avifKind = AvifEncoderSelector.PickAvailableKind(s.ChromaAvif, s.BitDepthAvif);
 
@@ -307,6 +316,7 @@ public sealed class CapturePipelineService
             PngFallbackEnabled = s.PngFallbackEnabled,
             ChromaSubsampling = chroma,
             OutputBitDepth = bitDepth,
+            Avif16BitRecipe = Avif16BitRecipePolicy.Parse(s.Avif16BitRecipe),
             Effort = effort,
             GainMapMode = s.GainMapMode == "Gray" ? GainMapMode.Gray : GainMapMode.Rgb,
             // 元数据承载已删（2026-11-03 二次收口：JPEG 恒写 ISO 21496-1，不做用户抉择）
@@ -435,6 +445,40 @@ public sealed class CapturePipelineService
         // 所以这里必须用 settings.HdrOutput 判定场景，不能用入参 hdrOutput。
         if (format == OutputFormat.AVIF)
         {
+            // ═══ 2026-12-06 高精度收口：显式选了低上限硬件时，先换后端再谈位深 ═══
+            // 旧路径：用户手选 NVENC + 12-bit，NegotiateBitDepth 会按 NVENC 上限把 12 钳成 10，
+            // 产物确实只剩 10-bit。这里在协商之前先把“无法满足请求位深”的硬件落到能覆盖
+            // 请求的软件后端（通常是 libaom），从根上避免“手动选了高精度却被静默降一档”。
+            // Auto 已在上面按色度+位深解析过，这里不重复改写；真正没有任何后端能满足时，
+            // 仍保留原选择并由下面的协商明确提示，不伪装成满足。
+            if (avifKind is not AvifEncoderKind.Auto)
+            {
+                int requestedDepth = Math.Min(bitDepth, AvifEncoderCapabilities.SdrMaxBitDepth);
+                int oldCeil = settings.HdrOutput
+                    ? AvifEncoderCapabilities.HdrBitDepthFor(avifKind)
+                    : AvifEncoderCapabilities.SdrBitDepthFor(avifKind);
+                if (requestedDepth > oldCeil)
+                {
+                    var replacement = AvifEncoderCapabilities.ResolveForDepth(
+                        avifKind, AvifEncoderSelector.IsKindAvailable, chroma, bitDepth);
+                    if (replacement != avifKind)
+                    {
+                        string oldName = AvifEncoderCapabilities.Caps(avifKind).DisplayName;
+                        string newName = AvifEncoderCapabilities.Caps(replacement).DisplayName;
+                        string msg =
+                            $"{oldName} 的{(settings.HdrOutput ? "HDR" : "SDR")}位深上限为 {oldCeil}-bit，"
+                            + $"无法满足 {requestedDepth}-bit；已改用 {newName}，位深/色度按请求保留";
+                        LogService.Warn("Pipeline", $"AVIF 高精度编码器改写: {msg}");
+                        if (!avifAutoResolved && s_lastDegradedToast != msg)
+                        {
+                            s_lastDegradedToast = msg;
+                            ToastService.ShowToast("AVIF 高精度编码器提示", msg, ToastTone.Warning);
+                        }
+                        avifKind = replacement;
+                    }
+                }
+            }
+
             var want = (bitDepth, chroma);
 
             if (settings.HdrOutput)
@@ -674,6 +718,8 @@ public sealed class CapturePipelineService
         CancellationToken ct = default, ID3D11Texture2D? gpuTexture = null,
         string? outputDir = null)
     {
+        // 编码期进程优先级 Normal（Capture 作用域若同时存在仍 AboveNormal）。
+        using var encodeTuning = ProcessTuningService.EnterEncode();
         var encoder = EncoderFactory.Create(settings.Format);
         // ═══ 2026-09-17 双路径策略：本入口源恒为 8-bit BGRA ⇒ 恒 8-bit 输出 ═══
         // 源只有 8-bit，升位深不产生信息、只徒增体积 ⇒ 无论用户设置什么位深都钳到 8
@@ -706,6 +752,9 @@ public sealed class CapturePipelineService
         PowerManager.PreventSleep();
         try
         {
+        await s_encodeGate.WaitAsync(ct);
+        try
+        {
         await Task.Run(async () =>
         {
             ct.ThrowIfCancellationRequested();
@@ -731,6 +780,8 @@ public sealed class CapturePipelineService
             await encoder.EncodeSdrAsync(pixels, w, h, settings, path, ct);
             encodeUs = PerfMeter.SinceMicro(tEncode);
         }, ct);
+        }
+        finally { s_encodeGate.Release(); }
         }
         finally
         {
@@ -759,6 +810,8 @@ public sealed class CapturePipelineService
         HdrFrameData hdrFrame, EncodingSettings settings,
         CancellationToken ct = default)
     {
+        // 编码期进程优先级 Normal（Capture 作用域若同时存在仍 AboveNormal）。
+        using var encodeTuning = ProcessTuningService.EnterEncode();
         var encoder = EncoderFactory.Create(settings.Format);
         var outDir = GetEffectiveOutputDir();
         var path = BuildOutputPath(settings.Format, outDir, settings);
@@ -791,6 +844,9 @@ public sealed class CapturePipelineService
         long tLeg = PerfMeter.Now();
         long encodeUs = 0, toSdrUs = 0;
         PowerManager.PreventSleep();
+        try
+        {
+        await s_encodeGate.WaitAsync(ct);
         try
         {
         await Task.Run(async () =>
@@ -864,6 +920,8 @@ public sealed class CapturePipelineService
                 encodeUs = PerfMeter.SinceMicro(tSdrEncode);
             }
         }, ct);
+        }
+        finally { s_encodeGate.Release(); }
         }
         finally
         {

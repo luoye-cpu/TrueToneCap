@@ -55,6 +55,20 @@ public sealed record WgcCaptureConfig
     /// 默认 true = 现有调用方行为不变：静默截图/立即捕获仍走 GPU 直通编码。</summary>
     public bool WantGpuTexture { get; init; } = true;
 
+    /// <summary>是否登记惰性 GPU 快照：捕获返回时不拷贝，只有下游首次读取
+    /// <c>CaptureResult.GpuTexture</c> 且确认不需要搬色时才回读。
+    /// <para>与 <see cref="WantGpuTexture"/> 二选一：静默拍用本项，避免 AVIF SDR 在
+    /// HDR 已成帧或需要色域矩阵时白付整屏 CopyResource；SDR 源且不搬色时仍能走 GPU 直通。</para></summary>
+    public bool LazyGpuTexture { get; init; }
+
+    /// <summary>是否返回 SDR 整帧像素。默认 true = 现有调用方行为不变。
+    /// <para>静默截图只需要 SDR 作为“HDR 没成帧”的兜底；HDR 成功时它谁也不读。
+    /// 置 false 后捕获侧不再先整帧回读 SDR，而是等 HDR 尝试结束：成帧就跳过这次回读
+    ///（4K 省约 13ms 回读 + 3～6ms 拷贝 + 33MB 缓冲），没成帧才补读。</para>
+    /// <para>选区路径不要置 false：预览/标注即便 HDR 成功也要吃 SDR 槽或整帧；
+    /// 该路径用 <see cref="WantSharedFrame"/> 冻 SDR 槽，本来就不走整帧回读。</para></summary>
+    public bool WantSdrPixels { get; init; } = true;
+
     /// <summary>把帧像素交给【生命周期超出本次捕获调用】的消费者时必须置 true（2026-11-11 性能审计 P1）。
     /// <para>复用缓冲（<c>_reuseSdr/_reuseHdr</c>）的契约是"调用方拿到返回值后当场消费完，下一帧
     /// 再进来时上一帧早已无人引用"。2026-08-25 的"后台持续编码"模型打破了这个契约：无感截图把
@@ -207,7 +221,12 @@ public sealed partial class WgcCaptureService : IDisposable
     //   · 空闲 20s 只 Pause（释放 CPU 帧/staging/latest/共享槽），保留 4K 帧池；
     //   · 显示器变更时尺寸没变就原样保留 session/framePool（DPI/色彩/HDR 开关走这条）；
     //   · 只有尺寸真的变了才做完整设备重建（一次 190MB，随后由空闲 Pause 持有复用）。
-    private const int IdleStopDelayMs = 20000; // 20 秒无截图则暂停会话并释放缓存
+    // 2026-12-05：从 const 改成按档位可调。默认 20s 与既有行为一致；
+    // 省内存档 5s 更早释放 CPU 缓冲，高性能档 60s 减少“隔一会儿再截”的冷启动。
+    private static int s_idleStopDelayMs = 20000;
+    public static int IdleStopDelayMs => Math.Clamp(Volatile.Read(ref s_idleStopDelayMs), 2000, 300000);
+    public static void SetIdleStopDelayMs(int ms)
+        => Volatile.Write(ref s_idleStopDelayMs, Math.Clamp(ms, 2000, 300000));
 
     /// <summary>
     /// 请求 DXGI 修剪本进程的视频内存分配。会话/交换链都 Dispose 后，驱动仍可能
@@ -438,6 +457,7 @@ public sealed partial class WgcCaptureService : IDisposable
         private ID3D11Texture2D? _latestTexture;
         private int _latestTexW, _latestTexH;
         private bool _latestTexValid;
+        private long _latestTexTick;   // 与 _latestTexture 同帧的 _frameTimestamp；惰性快照靠它拒绝“新纹理配旧像素”
 
         // ═══ 2026-10-30 路线 B：跨设备共享槽（给【另一个 D3D 设备】上的预览窗直接采样）═══
         // 与 _latestTexture 分开的一块：_latestTexture 每帧被覆写（直通编码要最新帧），
@@ -582,6 +602,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 _stagingTex = null; _stagingW = _stagingH = 0;
                 try { _latestTexture?.Dispose(); } catch { }
                 _latestTexture = null; _latestTexW = _latestTexH = 0; _latestTexValid = false;
+                _latestTexTick = 0;
                 try { ResetSharedSlotLocked(); } catch { }
             }
 
@@ -593,6 +614,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 _writeBufferHdr = null;
                 _frameTimestamp = 0;
                 _cpuSdrTick = _cpuHdrTick = 0;
+                _latestTexTick = 0;
             }
             _hasFrame = false;
             _consumerUntil = 0;
@@ -727,7 +749,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 long now = Environment.TickCount64;
 
                 // GPU 快照每帧都更新（直通编码与"按需回读"都靠它，成本是一次显卡内拷贝）
-                CacheTextureGpuCopy(texture, w, h);
+                CacheTextureGpuCopy(texture, w, h, now);
                 lock (_frameLock) { _frameTimestamp = now; }
                 // 到帧即证明这条会话是活的：清掉空闲恢复探测标记，并记下"曾经出过帧"。
                 _everHadFrame = true;
@@ -858,10 +880,13 @@ public sealed partial class WgcCaptureService : IDisposable
         //    帧回调线程随时会改写 _latestSdr/_latestHdr（见 OnFrameArrived 里 _writeBuffer* = _latest* 那一换）。
         //    省的是分配与 LOH 压力，不是同步。
 
-        /// <summary>获取最新 SDR 帧。<paramref name="reuse"/> 尺寸匹配时复用它（省一次分配）。</summary>
-        /// <remarks>空闲期没有逐帧回读时，这里从最近一帧的 GPU 快照补读一次（见 _consumerUntil 注释）。</remarks>
-        public byte[]? GetLatestSdr(byte[]? reuse)
+        /// <summary>获取最新 SDR 帧。<paramref name="reuse"/> 尺寸匹配时复用它（省一次分配）。
+        /// <paramref name="frameTick"/> 与返回像素同帧，供惰性 GPU 快照校验；不持有像素时为 0。</summary>
+        public byte[]? GetLatestSdr(byte[]? reuse) => GetLatestSdr(reuse, out _);
+
+        public byte[]? GetLatestSdr(byte[]? reuse, out long frameTick)
         {
+            frameTick = 0;
             // ═══ 汇总必须结算在刷新 _consumerUntil 之前 ═══
             // 下一行会把这个窗口的截止时刻改成 now+2000；之后再判"窗口到期"永远为假，
             // 累计只增不清、那行汇总一次也打不出来。
@@ -878,6 +903,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 {
                     long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     reusedCopy = CopySdr(_latestSdr, reuse);
+                    frameTick = _cpuSdrTick;
                     reusedMs = MsSince(t0);
                 }
             }
@@ -898,6 +924,7 @@ public sealed partial class WgcCaptureService : IDisposable
                     _latestSdr = fresh;
                     _cpuSdrTick = _frameTimestamp;
                     copied = CopySdr(fresh, reuse);
+                    frameTick = _cpuSdrTick;
                 }
                 // 只在这条路**拿到像素**时打：回读失败（锁超时/无快照）会落到下面的兜底，
                 // 那里已经有自己的一行；给失败也打一条 0.0ms 的"按需回读"是假读数。
@@ -913,6 +940,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 {
                     long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     fallback = CopySdr(_latestSdr, reuse);
+                    frameTick = _cpuSdrTick;
                     fallbackMs = MsSince(t0);
                 }
             }
@@ -1180,7 +1208,11 @@ public sealed partial class WgcCaptureService : IDisposable
         /// 返回的纹理是 Default 资源，不可 CPU 读，不可跨 D3D11 设备使用。
         /// 返回的纹理已增加引用计数（对应一次 Release），调用方用完后需 Dispose。
         /// 返回 null 表示无帧或 GPU 拷贝失败。</summary>
-        public ID3D11Texture2D? GetLatestTexture()
+        public ID3D11Texture2D? GetLatestTexture() => GetLatestTexture(null);
+
+        /// <summary>按帧时间戳取 GPU 纹理拷贝；<paramref name="expectedFrameTick"/> 非空时
+        /// 只允许返回与这份 CPU 像素同帧的纹理，否则返回 null（调用方走 CPU，绝不配错帧）。</summary>
+        public ID3D11Texture2D? GetLatestTexture(long? expectedFrameTick)
         {
             lock (_frameLock)
             {
@@ -1194,6 +1226,11 @@ public sealed partial class WgcCaptureService : IDisposable
                 {
                     lock (_gpuLock)
                     {
+                        if (expectedFrameTick is long expected && _latestTexTick != expected)
+                        {
+                            Log($"[WGC] GPU 纹理惰性获取跳过: 画面已推进（像素帧 {expected} / 纹理帧 {_latestTexTick}），改走 CPU");
+                            return null;
+                        }
                         var desc = _latestTexture.Description;
                         var snapshot = _d3dDevice.CreateTexture2D(new Texture2DDescription
                         {
@@ -1225,7 +1262,7 @@ public sealed partial class WgcCaptureService : IDisposable
         }
 
         /// <summary>在锁内缓存 GPU 纹理拷贝（从 WGC 帧纹理拷贝到本地的 Default 纹理）。</summary>
-        private void CacheTextureGpuCopy(ID3D11Texture2D wgcTexture, int w, int h)
+        private void CacheTextureGpuCopy(ID3D11Texture2D wgcTexture, int w, int h, long frameTick)
         {
             try
             {
@@ -1252,6 +1289,9 @@ public sealed partial class WgcCaptureService : IDisposable
                 var ctx = _d3dDevice.ImmediateContext;
                 ctx.CopyResource(_latestTexture, wgcTexture);
                 _latestTexValid = true;
+                // 纹理与时间戳必须在同一把 _gpuLock 内提交：惰性读取若只先校验时间戳、
+                // 再放锁去 CopyResource，下一帧可能在这两步之间把纹理换掉，形成“旧时间戳配新图”。
+                _latestTexTick = frameTick;
                 UpdateSharedSlotLocked();
                 }
             }
@@ -2036,10 +2076,11 @@ public sealed partial class WgcCaptureService : IDisposable
     /// 下一次截图不会继续继承死池。</para>
     /// </summary>
     private bool TryGetSdrFirstFrame(nint hmonitor, ref PooledSession session, int timeoutMs,
-                                     bool useReuse, out byte[] pixels)
+                                     bool useReuse, out byte[] pixels, out long frameTick)
     {
         pixels = null!;
-        byte[]? px = session.HasFrame ? session.GetLatestSdr(useReuse ? _reuseSdr : null) : null;
+        frameTick = 0;
+        byte[]? px = session.HasFrame ? session.GetLatestSdr(useReuse ? _reuseSdr : null, out frameTick) : null;
         if (px is not null) { pixels = px; return true; }
 
         if (!session.HasFrame)
@@ -2048,7 +2089,7 @@ public sealed partial class WgcCaptureService : IDisposable
             Log($"[WGC] SDR 等待首帧 (timeout={probe}ms)...");
             if (session.WaitForFirstFrame(probe))
             {
-                px = session.GetLatestSdr(useReuse ? _reuseSdr : null);
+                px = session.GetLatestSdr(useReuse ? _reuseSdr : null, out frameTick);
                 if (px is not null) { pixels = px; return true; }
             }
         }
@@ -2057,9 +2098,10 @@ public sealed partial class WgcCaptureService : IDisposable
         session = RebuildSdrSession(hmonitor, session);
         if (session.HasFrame || session.WaitForFirstFrame(timeoutMs))
         {
-            px = session.GetLatestSdr(useReuse ? _reuseSdr : null);
+            px = session.GetLatestSdr(useReuse ? _reuseSdr : null, out frameTick);
             if (px is not null) { pixels = px; return true; }
         }
+        frameTick = 0;
         return false;
     }
 
@@ -2285,10 +2327,29 @@ public sealed partial class WgcCaptureService : IDisposable
         }
     }
 
-    /// <summary>预热（懒启动模式下不再预热，仅记录日志）。</summary>
+    /// <summary>预热主屏 SDR 会话（仅高性能档调用）。
+    /// <para>懒启动模式默认不预热：空闲时白占约 33MB CPU 帧缓存 + 会话对象。高性能档用这笔常驻
+    /// 换首拍少一次 126ms 的建会话/首帧等待（2026-12-05 本机 MemorySaver 实测建 SDR 会话峰值 126.85ms）。</para>
+    /// <para>只建 SDR，不建 Float16/HDR：HDR 会话在首拍按能力判定创建，避免给 SDR 屏白建一条。</para></summary>
     public void WarmupSessions()
     {
-        Log("[Warmup] 懒启动模式：会话将在首次截图时按需创建");
+        try
+        {
+            var displays = DisplayEnumerator.EnumerateDisplays();
+            var primary = displays.FirstOrDefault(d => d.IsPrimary) ?? displays.FirstOrDefault();
+            if (primary is null)
+            {
+                LogInfo("[Warmup] 没有可用显示器，跳过预热");
+                return;
+            }
+            var session = GetOrCreateSdrSession(primary.MonitorHandle);
+            LogInfo($"[Warmup] 主屏 SDR 会话已预热: {primary.Name} {session.Width}x{session.Height}（仅高性能档）");
+        }
+        catch (Exception ex)
+        {
+            // 预热失败不是错误：首拍仍会懒创建。
+            LogInfo($"[Warmup] 预热失败（不影响截图，首拍会懒创建）: {ex.Message}");
+        }
     }
 
     /// <summary>截图完成后调用，启动延迟自动停止计时器。</summary>
@@ -2488,6 +2549,8 @@ public sealed partial class WgcCaptureService : IDisposable
     {
         if (!await s_captureLock.WaitAsync(0))
             throw new InvalidOperationException("已有另一个捕获正在进行，请稍后重试。");
+        // 捕获期 AboveNormal，结束后回落到当前状态（托盘隐藏则 BelowNormal）。
+        using var captureTuning = ProcessTuningService.EnterCapture();
         try
         {
             // ═══ 2026-09-19：捕获体搬到线程池，不再阻塞 UI 线程 ═══
@@ -2645,6 +2708,7 @@ public sealed partial class WgcCaptureService : IDisposable
             (sdrAgeMs < 0 ? "Age=无帧" : $"Age={sdrAgeMs}ms"));
 
         byte[]? sdrPixels = null;
+        long sdrFrameTick = 0;   // 与 sdrPixels 同帧；惰性 GPU 快照只能配这个时间戳，不能用“稍后读到的最新”
         // ═══ 路线 B（SDR 半，2026-10-30）：扩展范围屏上 SDR 像素也等到选区定了才按矩形回读 ═══
         // 条件里的 `hdrSession is not null` 是硬要求：没有 Float16 会话时，预览窗**只能**吃这张 SDR 整帧
         // （预览的 GPU 采样源是 HDR 槽），这里跳过回读就等于整屏只剩遮罩。
@@ -2678,15 +2742,26 @@ public sealed partial class WgcCaptureService : IDisposable
 
         if (sharedPreviewSdr.Handle == 0)
         {
-            // 2026-11-11 审计 P1：调用方要私有帧时（后台编码长生命周期消费者）不进复用槽，
-            // 也不把私有数组记回复用槽 —— 见 WgcCaptureConfig.WantPrivateFrame 的完整说明。
-            bool useSdrReuse = !config.WantPrivateFrame;
-            // 2026-11-30：首帧等待统一走自愈路径（失帧 ⇒ 淘汰重建 ⇒ 再等一次）
-            if (!TryGetSdrFirstFrame(targetMonitor, ref sdrSession, config.FrameTimeoutMs, useSdrReuse, out sdrPixels))
-                throw new TimeoutException($"SDR 捕获超时（{config.FrameTimeoutMs}ms）。");
-            // 记下这次实际用的缓冲：尺寸变了（切分辨率）时 GetLatestSdr 会另分配，
-            // 这里跟着更新，下一帧就能继续复用，不会卡在旧尺寸上反复重分配。
-            if (useSdrReuse) _reuseSdr = sdrPixels;
+            // 2026-12-05 W3：静默拍只把 SDR 当“HDR 未成帧”的兜底。
+            // 旧顺序在 HDR 还没尝试前就整帧回读 SDR，HDR 成功后这份像素没有任何读者。
+            // 现在由调用方用 WantSdrPixels=false 声明“可以延后”，这里只记一个待读标记，
+            // 等 HDR 结果出来再决定（见下方 2.5）。
+            if (!config.WantSdrPixels)
+            {
+                Log($"[WGC] SDR 整帧回读延后: 等 HDR 结果（成帧则跳过，未成帧再补读）");
+            }
+            else
+            {
+                // 2026-11-11 审计 P1：调用方要私有帧时（后台编码长生命周期消费者）不进复用槽，
+                // 也不把私有数组记回复用槽 —— 见 WgcCaptureConfig.WantPrivateFrame 的完整说明。
+                bool useSdrReuse = !config.WantPrivateFrame;
+                // 2026-11-30：首帧等待统一走自愈路径（失帧 ⇒ 淘汰重建 ⇒ 再等一次）
+                if (!TryGetSdrFirstFrame(targetMonitor, ref sdrSession, config.FrameTimeoutMs, useSdrReuse, out sdrPixels, out sdrFrameTick))
+                    throw new TimeoutException($"SDR 捕获超时（{config.FrameTimeoutMs}ms）。");
+                // 记下这次实际用的缓冲：尺寸变了（切分辨率）时 GetLatestSdr 会另分配，
+                // 这里跟着更新，下一帧就能继续复用，不会卡在旧尺寸上反复重分配。
+                if (useSdrReuse) _reuseSdr = sdrPixels;
+            }
         }
 
         int w = sdrSession.Width, h = sdrSession.Height;
@@ -2790,7 +2865,7 @@ public sealed partial class WgcCaptureService : IDisposable
                 sdrSession.ReleaseSharedFrame();
                 sharedPreviewSdr = default;
                 sharedReleaseSdr = null;
-                sdrPixels = sdrSession.GetLatestSdr(_reuseSdr);
+                sdrPixels = sdrSession.GetLatestSdr(_reuseSdr, out sdrFrameTick);
                 _reuseSdr = sdrPixels;
                 if (sdrPixels is null)
                     throw new TimeoutException($"SDR 捕获超时（{config.FrameTimeoutMs}ms）。");
@@ -2798,12 +2873,36 @@ public sealed partial class WgcCaptureService : IDisposable
             }
         }
 
+        // ═══ 2.5 SDR 兜底回读（2026-12-05 W3）═══
+        // WantSdrPixels=false 的调用方只把 SDR 当 HDR 失败兜底。到这里 HDR 已经试完：
+        //   · hdrPixels 非空 ⇒ 本拍下游只吃 HDR，SDR 整帧回读直接跳过；
+        //   · hdrPixels 为空 ⇒ 现在补读 SDR，语义与旧时序一致（只是从“先读”变成“后读”）。
+        // 共享槽路径不在此列：槽已被选区窗认领，HDR 失败时上面 2 的配对纪律已经补读过。
+        if (sdrPixels is null && sharedPreviewSdr.Handle == 0)
+        {
+            if (hdrPixels is not null && !config.WantSdrPixels)
+            {
+                Log($"[WGC] SDR 整帧回读跳过: HDR 已成帧且调用方只要 HDR 兜底（省 {w}x{h} BGRA 回读）");
+            }
+            else
+            {
+                bool useSdrReuse = !config.WantPrivateFrame;
+                if (!TryGetSdrFirstFrame(targetMonitor, ref sdrSession, config.FrameTimeoutMs, useSdrReuse, out sdrPixels, out sdrFrameTick))
+                    throw new TimeoutException($"SDR 捕获超时（{config.FrameTimeoutMs}ms）。");
+                if (useSdrReuse) _reuseSdr = sdrPixels;
+                if (!config.WantSdrPixels)
+                    Log($"[WGC] HDR 未成帧 ⇒ SDR 兜底整帧回读 {w}x{h}");
+            }
+        }
+
         // ═══ 3. 获取 GPU 纹理（用于 GPU 直通编码路径）═══
         // 优先使用 SDR 会话的纹理，因为 NVENC 输入格式为 BGRA8。
         // 只在调用方真要时才取：选区预览拿到结果就 Dispose，这张快照没人读 ——
         // 白取一次就是每张截图付满一次整屏分配 + CopyResource（4K BGRA8 约 33MB）。
+        // 2026-12-06：AVIF SDR 在 HDR 屏上 HDR 已成帧时会走 Float16→SDR CPU 出口，
+        // 这张 SDR GPU 快照同样没人读；hdrPixels 非空时直接跳过。
         ID3D11Texture2D? gpuTexture = null;
-        if (config.WantGpuTexture)
+        if (config.WantGpuTexture && hdrPixels is null)
         {
             try
             {
@@ -2814,6 +2913,14 @@ public sealed partial class WgcCaptureService : IDisposable
             {
                 Log($"[WGC] GPU 纹理获取失败: {ex.Message}（不影响编码结果）");
             }
+        }
+        else if (config.WantGpuTexture)
+        {
+            Log("[WGC] GPU 纹理按需跳过: HDR 已成帧，SDR 直通编码不会消费这张快照（省整屏 CopyResource）");
+        }
+        else if (config.LazyGpuTexture)
+        {
+            Log("[WGC] GPU 纹理惰性登记: 等下游确认不搬色再回读（HDR 成帧/搬色时零拷贝）");
         }
         else
         {
@@ -2827,6 +2934,7 @@ public sealed partial class WgcCaptureService : IDisposable
             HdrPixels = hdrPixels,
             Width = w,
             Height = h,
+            SdrFrameTick = sdrFrameTick,
             GpuTexture = gpuTexture,
             SharedHandle = sharedPreview.Handle,
             SharedWidth = sharedPreview.W,
@@ -2838,6 +2946,29 @@ public sealed partial class WgcCaptureService : IDisposable
         };
         result.SetSharedRelease(sharedRelease);   // 没被 TakeShared 认领时由 Dispose 交还
         result.SetSdrSharedRelease(sharedReleaseSdr);   // 同上；两块槽各自登记，漏一块就冻死一块
+
+        // 2026-12-06：静默拍登记惰性 GPU 快照。下游确认不需要搬色才会首次读 GpuTexture，
+        // 此时才做整屏 CopyResource；HDR 成帧或走 CPU 矩阵时这条 lambda 根本不会执行。
+        if (config.LazyGpuTexture && gpuTexture is null && sdrFrameTick > 0)
+        {
+            var lazySession = sdrSession;
+            result.SetLazyGpuTexture(() =>
+            {
+                try
+                {
+                    long expectedTick = result.SdrFrameTick;
+                    if (expectedTick <= 0) return null;   // 没有可配对的 CPU 像素，不许无校验取纹理
+                    var tex = lazySession.GetLatestTexture(expectedTick);
+                    Log($"[WGC] GPU 纹理惰性获取: {(tex is not null ? "✓" : "✗")}");
+                    return tex;
+                }
+                catch (Exception ex)
+                {
+                    Log($"[WGC] GPU 纹理惰性获取失败: {ex.Message}（不影响 CPU 编码）");
+                    return null;
+                }
+            });
+        }
 
         // 附加 ICC + 显示器信息
         try
@@ -2997,6 +3128,7 @@ public sealed partial class WgcCaptureService : IDisposable
     {
         if (!await s_captureLock.WaitAsync(0))
             throw new InvalidOperationException("已有另一个捕获正在进行，请稍后重试。");
+        using var captureTuning = ProcessTuningService.EnterCapture();
         // 同 CaptureMonitorAsync：内部有硬阻塞的首帧等待（SDR 逐屏 + HDR 会话），
         // 调用方是 UI 线程的 async void 处理器 ⇒ 搬到线程池，别把等待压在 UI 线程上。
         try { return await Task.Run(() => CaptureAllMonitorsInternalAsync(config)); }
@@ -3023,7 +3155,8 @@ public sealed partial class WgcCaptureService : IDisposable
                 PreferHdr = true, // 同时获取 HDR 和 SDR 数据
                 FrameTimeoutMs = config.FrameTimeoutMs,
                 WantSharedFrame = config.WantSharedFrame,  // 路线 B：单屏才有意义（多屏拼接的帧是虚拟桌面尺寸）
-                WantGpuTexture = config.WantGpuTexture     // 原样下传：关掉后这里再取一份，前面省的就白省了
+                WantGpuTexture = config.WantGpuTexture,    // 原样下传：关掉后这里再取一份，前面省的就白省了
+                LazyGpuTexture = config.LazyGpuTexture     // 惰性登记同样原样下传（否则单屏走全显示器入口时又退回 CPU）
             });
             sw.Stop();
             single.CaptureTimeMs = sw.ElapsedMilliseconds;
@@ -3138,7 +3271,7 @@ public sealed partial class WgcCaptureService : IDisposable
             // 2026-11-30：与单屏同口径的自愈（失帧 ⇒ 淘汰重建 ⇒ 再等一次）。
             // 多屏路径原来直接跳过重建 ⇒ 一次死池就让该屏在拼接图里永久变黑，且每次截图都白等 3s。
             if (!TryGetSdrFirstFrame(display.MonitorHandle, ref session, config.FrameTimeoutMs,
-                                     useReuse: false, out var pixels))
+                                     useReuse: false, out var pixels, out _))
             {
                 // 登记实际使用的那条会话（可能已被重建），供返回处聚合降级警告
                 stitchSessions.Add((display.Name, session));

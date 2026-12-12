@@ -77,7 +77,11 @@ public sealed record AvifMeasuredCaps(
         var chromas = new[] { ("420", Chroma420), ("422", Chroma422), ("444", Chroma444) }
             .Where(x => x.Item2).Select(x => x.Item1);
         string resolved = ResolvedKind is { } r ? $"（Auto→{r}）" : "";
-        return $"{Kind}{resolved}: 实测 色度 {string.Join("/", chromas)} · 位深 ≤{MaxBitDepth}-bit"
+        var effectiveKind = ResolvedKind ?? Kind;
+        string depth = effectiveKind is AvifEncoderKind.LibAom or AvifEncoderKind.Avifenc
+            ? $"主码流 ≤{MaxBitDepth}-bit · 16-bit 走 Sample Transform（12+4 主图 Profile 2 / 8+8 主图 Profile 0/1/2）"
+            : $"位深 ≤{MaxBitDepth}-bit";
+        return $"{Kind}{resolved}: 实测 色度 {string.Join("/", chromas)} · {depth}"
              + (True10BitInput ? " · 真 10-bit 输入" : "")
              + (HdrPath ? " · HDR" : "")
              + (Error is null ? "" : $" · {Error}");

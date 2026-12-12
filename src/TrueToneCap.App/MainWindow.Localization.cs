@@ -13,6 +13,7 @@ using System.Linq;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using TrueToneCap.App.Services;
+using TrueToneCap.Core.Services;
 
 namespace TrueToneCap.App;
 
@@ -84,6 +85,12 @@ public sealed partial class MainWindow : Window
         BehaviorTitle.Text = LocaleManager.Behavior;
         AutoStartChk.Content = LocaleManager.AutoStart;
         MinimizeTrayChk.Content = LocaleManager.MinimizeTray;
+        ResourceTitle.Text = LocaleManager.ResourceTitle;
+        ResourceModeLabel.Text = LocaleManager.ResourceModeLabel;
+        ResourceModeHint.Text = LocaleManager.ResourceModeHint;
+        SetComboItemText(ResourceModeCbo, "MemorySaver", LocaleManager.ResourceModeMemorySaver);
+        SetComboItemText(ResourceModeCbo, "Balanced", LocaleManager.ResourceModeBalanced);
+        SetComboItemText(ResourceModeCbo, "Performance", LocaleManager.ResourceModePerformance);
 
         // ── 日志详细度：Tag 才是档位语义，这里只换显示文案 ──
         if (LogVerbosityLabel is not null) LogVerbosityLabel.Text = LocaleManager.LogVerbosity;
@@ -143,6 +150,11 @@ public sealed partial class MainWindow : Window
         // 2026-09-26：GainMap 色度的标签与三档文案已随控件一并删除（并入 JPEG LI 后共用那一条下拉）。
         SetComboItemText(AvifChromaCbo, "422", LocaleManager.AvifChroma422);
         SetComboItemText(AvifChromaCbo, "420", LocaleManager.AvifChroma420);
+        // 16-bit recipe 行收起时项不在可视树里，必须按 Tag 点名；标签同理。
+        if (Avif16BitRecipeLabelTxt is not null)
+            Avif16BitRecipeLabelTxt.Text = LocaleManager.Tr("16-bit 扩展");
+        SetComboItemText(Avif16BitRecipeCbo, "12+4", LocaleManager.Tr("12+4（默认，12-bit 主图，Profile 2）"));
+        SetComboItemText(Avif16BitRecipeCbo, "8+8", LocaleManager.Tr("8+8（8-bit 基础主图）"));
 
         SetComboItemText(GainMapModeCbo, "Rgb", LocaleManager.GmRgb);
         SetComboItemText(GainMapModeCbo, "Gray", LocaleManager.GmGray);
@@ -196,6 +208,12 @@ public sealed partial class MainWindow : Window
 
         // 2026-11-16 模型展示名以 XAML 中的平台/模型标识为准（专有名词不翻译）；只保留“自定义”一项。
         SetComboItemText(LlmModelCbo, "custom", LocaleManager.LlmCustom);
+        // API 类型：收起时项不在可视树里，必须按 Tag 逐个点名。
+        SetComboItemText(LlmApiTypeCbo, LlmApiProtocol.OpenAiChatTag, LocaleManager.Tr("OpenAI Chat Completions（兼容）"));
+        SetComboItemText(LlmApiTypeCbo, LlmApiProtocol.OpenAiResponsesTag, LocaleManager.Tr("OpenAI Responses"));
+        SetComboItemText(LlmApiTypeCbo, LlmApiProtocol.AnthropicTag, LocaleManager.Tr("Anthropic Messages"));
+        SetComboItemText(LlmApiTypeCbo, LlmApiProtocol.GeminiTag, LocaleManager.Tr("Gemini API"));
+        if (LlmFetchModelsBtn is not null) LlmFetchModelsBtn.Content = LocaleManager.Tr("拉取模型");
 
         SetComboItemText(TargetLangCbo, "zh-CN", LocaleManager.TlChinese);
         SetComboItemText(TargetLangCbo, "en", LocaleManager.TlEnglish);

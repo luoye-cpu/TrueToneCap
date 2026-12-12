@@ -6,7 +6,6 @@
 
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -2272,13 +2271,7 @@ public class TranslationService
     /// </summary>
     private async Task<string> SendLlmChatAsync(LlmChatRequest requestBody, CancellationToken ct)
     {
-        string endpoint = ChatCompletionsUrl(_config.ApiEndpoint);
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = JsonContent.Create(requestBody, LlmJsonContext.Default.LlmChatRequest)
-        };
-        if (!string.IsNullOrWhiteSpace(_config.ApiKey))
-            request.Headers.Add("Authorization", $"Bearer {_config.ApiKey}");
+        using var request = LlmApiProtocol.CreateTextRequest(_config, requestBody);
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(LlmTextRequestTimeout);
@@ -2299,12 +2292,8 @@ public class TranslationService
                 throw new LlmHttpException((int)response.StatusCode, retryAfter, errBody);
             }
 
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(linkedCts.Token));
-            return doc.RootElement
-                .GetProperty("choices")[0]
-                .GetProperty("message")
-                .GetProperty("content")
-                .GetString() ?? "";
+            string json = await response.Content.ReadAsStringAsync(linkedCts.Token);
+            return LlmApiProtocol.ExtractText(_config.ApiType, json);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -2346,7 +2335,7 @@ public class TranslationService
     {
         if (string.IsNullOrWhiteSpace(content))
             throw new InvalidOperationException(
-                "端点回了 HTTP 200，但 choices[0].message.content 是空的（JSON null 或空白）⇒ 这次没有返回译文");
+                "端点回了 HTTP 200，但响应正文为空（JSON null 或空白）⇒ 这次没有返回译文");
 
         var sanitized = SanitizeSingleLine(content);
         if (sanitized is null)
@@ -2897,8 +2886,6 @@ public class TranslationService
                 $"截图 PNG 为 {png.Length / 1024.0 / 1024.0:F1} MB，超过视觉端点单次上限 " +
                 $"{VisionPngMaxBytes / 1024 / 1024} MB —— 请缩小选区，或把翻译模式切回 LLM（文字走 OCR 再翻译）。");
 
-        string endpoint = ChatCompletionsUrl(_config.ApiEndpoint);
-
         string model = !string.IsNullOrWhiteSpace(_config.ModelName) ? _config.ModelName : LlmModelPolicy.DefaultModel;
 
         // 输出契约交给 LlmPromptPolicy（精确行数/逐行/注入防护/保留规则）。
@@ -2906,27 +2893,11 @@ public class TranslationService
         // 这条链路就退化成文本路了；只用 OCR 行数作为对齐锚点。
         string instruction = LlmPromptPolicy.BuildVisionInstruction(
             _config.SystemPrompt, targetLang, expectedLineCount);
+        string dataUrl = "data:image/png;base64," + Convert.ToBase64String(png);
 
-        var requestBody = new LlmVisionRequest(
-            Model: model,
-            Messages:
-            [
-                new LlmVisionMessage("user",
-                [
-                    new LlmContentPart("text", instruction, null),
-                    new LlmContentPart("image_url", null,
-                        new LlmImageUrl("data:image/png;base64," + Convert.ToBase64String(png)))
-                ])
-            ],
-            Temperature: LlmModelPolicy.TemperatureFor(model),
-            MaxTokens: 4096);
-
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = JsonContent.Create(requestBody, LlmJsonContext.Default.LlmVisionRequest)
-        };
-        if (!string.IsNullOrWhiteSpace(_config.ApiKey))
-            request.Headers.Add("Authorization", $"Bearer {_config.ApiKey}");
+        using var request = LlmApiProtocol.CreateVisionRequest(
+            _config, model, instruction, dataUrl,
+            LlmModelPolicy.TemperatureFor(model), 4096);
 
         string content;
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -2936,12 +2907,8 @@ public class TranslationService
             await WaitIfRateLimitedAsync(linkedCts.Token);
             using var response = await s_visionHttp.SendAsync(request, linkedCts.Token);
             response.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(linkedCts.Token));
-            content = doc.RootElement
-                .GetProperty("choices")[0]
-                .GetProperty("message")
-                .GetProperty("content")
-                .GetString() ?? "";
+            string json = await response.Content.ReadAsStringAsync(linkedCts.Token);
+            content = LlmApiProtocol.ExtractText(_config.ApiType, json);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -3075,6 +3042,14 @@ public sealed class TranslationNotConfiguredException : TranslationException
     public bool UseVision { get; set; }
     public string ApiEndpoint { get; set; } = "";
     public string ApiKey { get; set; } = "";
+
+    /// <summary>
+    /// LLM 接入协议。默认 OpenAI Chat Completions，保持旧配置与自建兼容网关原样可用；
+    /// 可选 OpenAI Responses / Anthropic Messages / Gemini generateContent。
+    /// 取值用 <see cref="LlmApiProtocol.Normalize"/> 收口，避免 JSON 里出现未知串。
+    /// </summary>
+    public string ApiType { get; set; } = LlmApiProtocol.DefaultType;
+
     public string ModelName { get; set; } = LlmModelPolicy.DefaultModel;
     public string SystemPrompt { get; set; } = "";
     public string TargetLanguage { get; set; } = "zh-CN";

@@ -325,6 +325,9 @@ public sealed partial class HdrCaptureWindow : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool DestroyWindow(nint h);
     [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindowAsync(nint h, int nCmdShow);
+    [LibraryImport("user32.dll")]
     private static partial nint DefWindowProcW(nint h, uint m, nint w, nint l);
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -418,6 +421,7 @@ public sealed partial class HdrCaptureWindow : IDisposable
     // 移除后窗口有正常 redirection surface, DWM 合成 swap chain 内容到屏幕。
     private const uint WS_EX = 0x00000008 | 0x00000080;
     private const uint SWP_F = 0x0040 | 0x0010;
+    private const int SW_HIDE = 0;
     private static readonly nint TOP = new(-1), CROSS = new(32515);
     private const uint WM_PAINT = 0x000F, WM_ERASE = 0x0014, WM_KEY = 0x0100, WM_LD = 0x0201, WM_LU = 0x0202, WM_MM = 0x0200;
     private const uint WM_CHAR = 0x0102, WM_KEYUP = 0x0101, WM_PASTE = 0x0302, WM_CUT = 0x0300, WM_UNDO = 0x0304;
@@ -4530,9 +4534,16 @@ public sealed partial class HdrCaptureWindow : IDisposable
         // 不再对已释放资源操作。
         _closing = true;
         _renderSignal.Set(); // 唤醒渲染线程检查退出
-        StopRenderThread(); // 先停渲染线程，再销毁窗口/释放资源
+        StopRenderThread(); // 先停渲染线程，再隐藏窗口/释放资源
         DumpPreviewMeters("Close");   // F4 仪表：渲染线程已停 ⇒ 账是齐的（定时器在上面已 Dispose）
-        if (_hwnd != 0) { s_windows.TryRemove(_hwnd, out _); DestroyWindow(_hwnd); _hwnd = 0; }
+        // 2026-12-05：Close 不再同步 DestroyWindow（实测 14.7ms / P95 46.0ms，正好压在
+        // “抬起→编码启动”的关键路径上）。同步 ShowWindow(SW_HIDE) 实测也要 10–22ms，
+        // 所以改用 ShowWindowAsync：调用本身 <1ms，隐藏消息在下一轮消息泵生效
+        // （实测 Close 后 1–2ms 落地，早于选区回读/编码启动）。
+        // 真正的释放留给 using 作用域末尾的 Dispose→Cleanup；窗口对象和 D3D 资源
+        // 本来也要活到那一拍。_hwnd 保持非零，RequestCancel 用 _closing 防重复；
+        // s_windows 映射也留到 Cleanup。
+        if (_hwnd != 0) ShowWindowAsync(_hwnd, SW_HIDE);
         IsInitialized = false;
     }
 
@@ -4563,7 +4574,7 @@ public sealed partial class HdrCaptureWindow : IDisposable
     /// <summary>外部强制取消（应用退出时由 MainWindow 调用，触发 ActionCompleted + 关闭窗口）。</summary>
     public void RequestCancel()
     {
-        if (_hwnd == 0 || _disposed) return; // 已关闭/已销毁，防止重复触发
+        if (_hwnd == 0 || _disposed || _closing) return; // 已关闭/已销毁/正在关闭，防止重复触发
         FireAction(MainToolbarAction.Cancel, 0, 0, 0, 0);
         Close();
     }

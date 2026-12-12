@@ -121,6 +121,9 @@ public static class UsabilityTests
         // 7a. 每种格式 + 基础编码测试
         SdrEncode_AllFormats(testPattern, 1920, 1080);
         SdrEncode_AllFormats(smallPattern, 127, 63);
+        JxlStdin_NoTempInput(testPattern, 1920, 1080);
+        ManagedPng_PathStream_ByteParity(testPattern, 1920, 1080);
+        JpegLi_ConvertBgraToRgb_ParallelEqualsSerial(testPattern, 640, 360);
 
         // 7b. 色度采样组合测试 (JPEG)
         SdrEncode_ChromaCombinations(testPattern, 1920, 1080);
@@ -177,6 +180,7 @@ public static class UsabilityTests
         Console.WriteLine("\n── 13. FormatHelper ──");
         FormatHelper_HdrToPq16_Valid();
         FormatHelper_Rgba16ToBgra16_Valid();
+        FormatHelper_HdrToPq16Bgra_FusedParity();
         FormatHelper_GetColorMetadata_AllTags();
         FormatHelper_ToSdr_AllModes();
 
@@ -862,6 +866,122 @@ public static class UsabilityTests
                 Assert($"SDR {fmt} {w}x{h}", false, ex.GetType().Name + ": " + ex.Message);
             }
         }
+    }
+
+    static void JxlStdin_NoTempInput(byte[] bgra, int w, int h)
+    {
+        if (!NativeJxlEncoder.IsAvailable)
+        {
+            Skip($"JXL stdin {w}x{h}", "cjxl.exe 不可用（本机缺 native 工具）");
+            return;
+        }
+
+        string p8 = Path.Combine(OutDir, $"jxl_stdin8_{w}x{h}.jxl");
+        string p16 = Path.Combine(OutDir, $"jxl_stdin16_{w}x{h}.jxl");
+        string pHdr = Path.Combine(OutDir, $"jxl_stdin_hdr_{w}x{h}.jxl");
+        foreach (var p in new[] { p8, p16, pHdr }) if (File.Exists(p)) File.Delete(p);
+
+        int before = Directory.GetFiles(Path.GetTempPath(), "ttc_jxl*").Length;
+        try
+        {
+            NativeJxlEncoder.Encode(bgra, w, h, p8, distance: 1.0f, bitDepth: 8,
+                chroma: "444", colorSpaceTag: "sRGB");
+            NativeJxlEncoder.Encode16Bgra16(FormatHelper.Bgra8ToBgra16BE(bgra), w, h, p16,
+                distance: 1.0f, bitDepth: 10, chroma: "444", colorSpaceTag: "sRGB");
+            NativeJxlEncoder.EncodeHdrBgra16(FormatHelper.Bgra8ToBgra16BE(bgra), w, h, pHdr,
+                distance: 1.0f, colorSpaceTag: "BT2020", chroma: "444");
+        }
+        catch (Exception ex)
+        {
+            Assert($"JXL stdin {w}x{h}", false, ex.GetType().Name + ": " + ex.Message);
+            return;
+        }
+
+        int after = Directory.GetFiles(Path.GetTempPath(), "ttc_jxl*").Length;
+        Assert($"JXL stdin 8-bit {w}x{h}: 产物非空", File.Exists(p8) && new FileInfo(p8).Length > 0);
+        Assert($"JXL stdin 16-bit {w}x{h}: 产物非空", File.Exists(p16) && new FileInfo(p16).Length > 0);
+        Assert($"JXL stdin HDR {w}x{h}: 产物非空", File.Exists(pHdr) && new FileInfo(pHdr).Length > 0);
+        Assert($"JXL stdin {w}x{h}: 不产生 ttc_jxl* 输入临时文件", after == before,
+            $"before={before} after={after}");
+    }
+
+    /// <summary>JXL/AVIF 的 16-bit PNG 中转从“写文件”改为“写管道”后，PNG 负载必须逐字节不变；
+    /// 否则 cjxl/avifenc 收到的是另一份输入，最终产物就不再可比。这里直接比路径入口与流入口。</summary>
+    static void ManagedPng_PathStream_ByteParity(byte[] bgra, int w, int h)
+    {
+        var bgra16 = FormatHelper.Bgra8ToBgra16BE(bgra);
+        string path = Path.Combine(OutDir, $"managedpng_path_stream_{w}x{h}.png");
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+            ManagedPngEncoder.Encode16(bgra16, w, h, path, bitDepth: 10, fastest: true);
+            using var ms = new MemoryStream();
+            ManagedPngEncoder.Encode16(bgra16, w, h, ms, bitDepth: 10, fastest: true);
+            byte[] fileBytes = File.ReadAllBytes(path);
+            byte[] streamBytes = ms.ToArray();
+            var shaFile = System.Security.Cryptography.SHA256.HashData(fileBytes);
+            var shaStream = System.Security.Cryptography.SHA256.HashData(streamBytes);
+            Assert($"ManagedPng 16-bit {w}x{h}: 路径/流入口长度一致",
+                fileBytes.Length == streamBytes.Length,
+                $"file={fileBytes.Length} stream={streamBytes.Length}");
+            Assert($"ManagedPng 16-bit {w}x{h}: 路径/流入口 SHA256 一致（JXL 中转负载未变）",
+                shaFile.AsSpan().SequenceEqual(shaStream),
+                $"file={Convert.ToHexString(shaFile)[..16]} stream={Convert.ToHexString(shaStream)[..16]}");
+        }
+        catch (Exception ex)
+        {
+            Assert($"ManagedPng 16-bit {w}x{h} 路径/流入口", false, ex.GetType().Name + ": " + ex.Message);
+        }
+        finally
+        {
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+    }
+
+    /// <summary>JPEG-LI 的 BGRA→RGB24 在 4K 上按行并行。每行只写自己的 dst 区间，
+    /// 输出必须与串行公式逐字节一致；这里用反射直接打私有转换，避免只测“能编码”。</summary>
+    static void JpegLi_ConvertBgraToRgb_ParallelEqualsSerial(byte[] bgra, int w, int h)
+    {
+        if ((long)w * h < 65536)
+        {
+            Assert("JPEG-LI 并行转换夹具尺寸需超过并行阈值", false, $"{w}x{h}");
+            return;
+        }
+        var expected = new byte[w * h * 3];
+        for (int y = 0; y < h; y++)
+        {
+            int src = y * w * 4, dst = y * w * 3;
+            for (int x = 0; x < w; x++)
+            {
+                expected[dst++] = bgra[src + 2];
+                expected[dst++] = bgra[src + 1];
+                expected[dst++] = bgra[src];
+                src += 4;
+            }
+        }
+
+        try
+        {
+            var mi = typeof(JpegLiNative).GetMethod("ConvertBgraToRgb",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert("JPEG-LI 转换入口存在", mi is not null);
+            if (mi is null) return;
+            var actual = (byte[]?)mi.Invoke(null, new object[] { bgra, w, h });
+            Assert($"JPEG-LI 并行 BGRA→RGB24 {w}x{h}: 与串行公式逐字节一致",
+                actual is not null && actual.AsSpan().SequenceEqual(expected),
+                actual is null ? "反射返回 null" : $"首个不同字节 {FirstDiff(actual, expected)}");
+        }
+        catch (Exception ex)
+        {
+            Assert($"JPEG-LI 并行 BGRA→RGB24 {w}x{h}", false, ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
+    static int FirstDiff(byte[] a, byte[] b)
+    {
+        int n = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < n; i++) if (a[i] != b[i]) return i;
+        return a.Length == b.Length ? -1 : n;
     }
 
     static void SdrEncode_ChromaCombinations(byte[] bgra, int w, int h)
@@ -2057,6 +2177,41 @@ public static class UsabilityTests
         Assert("Rgba16ToBgra16: 红→BGRA[0]=0(B)", bgra16[0] == 0 && bgra16[1] == 0);
         // 第1像素 R=255 → 16位大端 [0x00,0xFF] 位于 offset 4,5
         Assert("Rgba16ToBgra16: 红→BGRA[4..5]=R(大端)", bgra16[4] == 0 && bgra16[5] == 255);
+    }
+
+    /// <summary>2026-12-05：HDR 融合路径必须与“HdrToPq16 + Rgba16ToBgra16Bytes”逐字节一致。
+    /// 两种尺寸都过：17×9 走单线程分支，300×200 走 Parallel.For 分支。</summary>
+    static void FormatHelper_HdrToPq16Bgra_FusedParity()
+    {
+        foreach (var (w, h) in new[] { (17, 9), (300, 200) })
+        {
+            var rng = new Random(1234 + w * 31 + h);
+            var px = new float[w * h * 4];
+            for (int i = 0; i < px.Length; i += 4)
+            {
+                // 覆盖黑、SDR 白、超白、负值和任意 alpha；PQ 对负值应钳到 0。
+                px[i] = (float)(rng.NextDouble() * 2.0 - 0.25);
+                px[i + 1] = (float)(rng.NextDouble() * 2.0 - 0.25);
+                px[i + 2] = (float)(rng.NextDouble() * 2.0 - 0.25);
+                px[i + 3] = (float)rng.NextDouble();
+            }
+            var frame = new HdrFrameData { Pixels = px, Width = w, Height = h };
+            foreach (int depth in new[] { 10, 12, 16 })
+            {
+                foreach (var tag in new[] { "sRGB", "BT2020", "AdobeRGB" })
+                {
+                    var expectedPq = FormatHelper.HdrToPq16(frame, tag, depth);
+                    var expected = FormatHelper.Rgba16ToBgra16Bytes(expectedPq, w, h);
+                    var (actual, peak) = FormatHelper.HdrToPq16BgraBytes(frame, tag, depth);
+                    bool same = expected.AsSpan().SequenceEqual(actual);
+                    Assert($"HdrToPq16Bgra 融合字节一致 ({w}x{h}, {depth}-bit, {tag})",
+                        same, $"len expected={expected.Length} actual={actual.Length}");
+                    float expectedPeak = FormatHelper.ComputePeakNits(expectedPq);
+                    Assert($"HdrToPq16Bgra 峰值一致 ({w}x{h}, {depth}-bit, {tag})",
+                        Math.Abs(expectedPeak - peak) < 1e-4f, $"{expectedPeak} vs {peak}");
+                }
+            }
+        }
     }
 
     static void FormatHelper_GetColorMetadata_AllTags()

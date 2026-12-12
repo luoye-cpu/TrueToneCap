@@ -73,6 +73,47 @@ public sealed partial class MainWindow : Window
         SaveSettingsQuiet();
     }
 
+    /// <summary>把资源档位映射到三个可调参数：OCR 空闲卸载、WGC 空闲回收、无感编码队列。
+    /// 不改任何质量/色度/位深/分辨率/编码器参数；三档只决定“缓存留多久、队列排多长”。
+    /// <para>默认 Balanced 保持 30min/20s/4，与 0.3.21 的现场行为一致；MemorySaver 把
+    /// OCR 缩到 2min、WGC 5s、队列 2，并在托盘隐藏时收缩工作集；Performance 把 WGC 留到 60s，
+    /// 队列仍 4（单路编码本身已经多核，不靠并行提质量）。</para></summary>
+    private void ApplyResourceMode()
+    {
+        int ocrSeconds = 1800, wgcMs = 20000, queue = 4;
+        bool trimWorkingSet = false;
+        switch (_settings.ResourceMode)
+        {
+            case "MemorySaver":
+                ocrSeconds = 120; wgcMs = 5000; queue = 2; trimWorkingSet = true;
+                break;
+            case "Performance":
+                ocrSeconds = 1800; wgcMs = 60000; queue = 4; trimWorkingSet = false;
+                break;
+            default: // Balanced
+                ocrSeconds = 1800; wgcMs = 20000; queue = 4; trimWorkingSet = false;
+                break;
+        }
+
+        MultiOcrService.SetIdleUnloadAfterSeconds(ocrSeconds);
+        WgcCaptureService.SetIdleStopDelayMs(wgcMs);
+        SetMaxPendingEncodeTasks(queue);
+        s_trimWorkingSetOnTrayIdle = trimWorkingSet;
+        if (_settings.ResourceMode == "Performance" && _wgcService is not null)
+            _wgcService.WarmupSessions();
+        LogService.Info("Settings",
+            $"资源档位={_settings.ResourceMode}：OCR 空闲卸载={ocrSeconds}s，WGC 空闲回收={wgcMs / 1000}s，"
+            + $"无感编码队列={queue}，托盘工作集收缩={(trimWorkingSet ? "启用" : "关闭")}");
+    }
+
+    private void OnResourceModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady) return;
+        _settings.ResourceMode = (ResourceModeCbo.SelectedItem as ComboBoxItem)?.Tag as string ?? "Balanced";
+        ApplyResourceMode();
+        SaveSettingsQuiet();
+    }
+
     /// <summary>
     /// 硬件编码开关（用户点击）。
     ///
@@ -147,6 +188,9 @@ public sealed partial class MainWindow : Window
         AutoStartChk.IsChecked = _settings.AutoStart;
         PreviewChk.IsChecked = _settings.ShowPreview;
         MinimizeTrayChk.IsChecked = _settings.MinimizeToTray;
+        // 2026-12-05 资源档位：回显后立刻落地，保证 OCR/WGC/队列与设置文件一致。
+        SetComboByTag(ResourceModeCbo, _settings.ResourceMode);
+        ApplyResourceMode();
         UiAnimationsChk.IsChecked = _settings.EnableUiAnimations;
         // 换格式保底开关（2026-09-29）：默认勾上 = 与这次改动之前的行为一致
         PngFallbackChk.IsChecked = _settings.PngFallbackEnabled;
@@ -181,6 +225,18 @@ public sealed partial class MainWindow : Window
         if (BdPngCbo is not null) SetComboByTag(BdPngCbo, _settings.BitDepthPng.ToString());
         if (BdJpegXlCbo is not null) SetComboByTag(BdJpegXlCbo, _settings.BitDepthJpegXl.ToString());
         if (BdAvifCbo is not null) SetComboByTag(BdAvifCbo, _settings.BitDepthAvif.ToString());
+        // 启动回显时 SelectionChanged 可能因 _uiReady=false 被吞掉；这里显式把控件选中项
+        // 回写到快照字段，否则盘上 12-bit + Auto/HDR 会在首次静默截图变成 10-bit
+        // （控件显示 12、_settings 却仍是 XAML 默认 10 ⇒ BuildEncodingSettings 拿错值）。
+        if (BdAvifCbo?.SelectedItem is ComboBoxItem bdAvifItem
+            && int.TryParse(bdAvifItem.Tag as string, out var echoedAvifDepth))
+            _settings.BitDepthAvif = echoedAvifDepth;
+        // 16-bit recipe 与位深分开：位深仍是 int，recipe 决定 --depth 的组合。
+        if (Avif16BitRecipeCbo is not null)
+            SetComboByTag(Avif16BitRecipeCbo, Avif16BitRecipePolicy.Normalize(_settings.Avif16BitRecipe));
+        if (Avif16BitRecipeCbo?.SelectedItem is ComboBoxItem recipeItem)
+            _settings.Avif16BitRecipe = Avif16BitRecipePolicy.Normalize(recipeItem.Tag as string);
+        UpdateAvif16BitRecipeVisibility();
         if (BdTiffCbo is not null) SetComboByTag(BdTiffCbo, _settings.BitDepthTiff.ToString());
         if (ChromaJpegXlCbo is not null) SetComboByTag(ChromaJpegXlCbo, _settings.ChromaJpegXl);
         if (ChromaJpegLiCbo is not null) SetComboByTag(ChromaJpegLiCbo, _settings.ChromaJpegLi);
@@ -218,6 +274,7 @@ public sealed partial class MainWindow : Window
         SetComboByTag(TranslationModeCbo, _settings.TranslationMode);
         OnTranslationModeChanged(TranslationModeCbo, null!);
         LlmEndpointTxt.Text = _settings.LlmEndpoint;
+        SetLlmApiTypeTag(LlmApiProtocol.Normalize(_settings.LlmApiType, _settings.LlmEndpoint));
         LlmApiKeyTxt.Text = _settings.LlmApiKey;
         LlmModelTxt.Text = _settings.LlmModel;
         LlmPromptTxt.Text = _settings.LlmSystemPrompt;
@@ -381,6 +438,7 @@ public sealed partial class MainWindow : Window
             _settings.AutoStart = AutoStartChk.IsChecked == true;
             _settings.ShowPreview = PreviewChk.IsChecked == true;
             _settings.MinimizeToTray = MinimizeTrayChk.IsChecked == true;
+            _settings.ResourceMode = (ResourceModeCbo.SelectedItem as ComboBoxItem)?.Tag as string ?? "Balanced";
             _settings.EnableUiAnimations = UiAnimationsChk.IsChecked == true;
             _settings.PngFallbackEnabled = PngFallbackChk.IsChecked == true;
             _settings.ToastOnCapture = ToastCaptureChk.IsChecked == true;
@@ -414,6 +472,7 @@ public sealed partial class MainWindow : Window
             _settings.BitDepthPng = int.TryParse((BdPngCbo?.SelectedItem as ComboBoxItem)?.Tag as string, out var bdp) ? bdp : 8;
             _settings.BitDepthJpegXl = int.TryParse((BdJpegXlCbo?.SelectedItem as ComboBoxItem)?.Tag as string, out var bdjxl) ? bdjxl : 10;
             _settings.BitDepthAvif = int.TryParse((BdAvifCbo?.SelectedItem as ComboBoxItem)?.Tag as string, out var bdav) ? bdav : 10;
+            _settings.Avif16BitRecipe = (Avif16BitRecipeCbo?.SelectedItem as ComboBoxItem)?.Tag as string ?? "12+4";
             _settings.BitDepthJpegLi = 8; // JPEG LI 固定 8-bit
             _settings.BitDepthWebP = 8;   // WebP 固定 8-bit
             _settings.BitDepthTiff = int.TryParse((BdTiffCbo?.SelectedItem as ComboBoxItem)?.Tag as string, out var bdt) ? bdt : 8;
@@ -472,6 +531,8 @@ public sealed partial class MainWindow : Window
             _settings.TranslationMode = (TranslationModeCbo.SelectedItem as ComboBoxItem)?.Tag as string ?? "Free";
             _settings.UseCustomLlm = _settings.TranslationMode is "LLM" or "Vision";
             _settings.LlmEndpoint = LlmEndpointTxt.Text;
+            _settings.LlmApiType = (LlmApiTypeCbo.SelectedItem as ComboBoxItem)?.Tag as string
+                ?? LlmApiProtocol.DefaultType;
             _settings.LlmApiKey = LlmApiKeyTxt.Text;
             _settings.LlmModel = LlmModelTxt.Text;
             _settings.LlmSystemPrompt = LlmPromptTxt.Text;

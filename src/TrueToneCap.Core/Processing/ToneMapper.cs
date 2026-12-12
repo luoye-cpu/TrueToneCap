@@ -369,6 +369,46 @@ public static class ToneMapper
     }
 
     /// <summary>
+    /// 与 <see cref="FloatToSRgbBytes"/> 逐位同义，但把调用方已经算好的 3×3 色域矩阵
+    /// 合进同一趟遍历：先做 scRGB→目标色域线性，再做色调映射 / gamma / 量化。
+    /// <para>2026-12-05 性能优化：原路径 <c>PrepareSdrLinearFloat</c> 先分配并写一份
+    /// 126.6 MiB（4K）的 float[] 中转，再读它做 tone；本方法不落中转，矩阵结果只留在
+    /// 寄存器里。矩阵公式、tone 顺序、gamma 量化与分段版逐字一致，输出必须逐字节相同。</para>
+    /// <para>只给 8-bit SDR 腿用；16-bit / 10-bit 出口仍走各自的容器打包方法。</para>
+    /// </summary>
+    internal static byte[] FloatToSRgbBytesWithMatrix(float[] hdrPixels, int width, int height,
+        ToneMappingParams toneParams, string? colorSpaceTag, float[,] matrix)
+    {
+        var bytes = new byte[width * height * 4];
+        int pixelCount = width * height;
+        var (scale, wr, wg, wb) = PrepareSdrKernel(toneParams, colorSpaceTag);
+        float m00 = matrix[0, 0], m01 = matrix[0, 1], m02 = matrix[0, 2];
+        float m10 = matrix[1, 0], m11 = matrix[1, 1], m12 = matrix[1, 2];
+        float m20 = matrix[2, 0], m21 = matrix[2, 1], m22 = matrix[2, 2];
+
+        Parallel.For(0, pixelCount, pi =>
+        {
+            int i = pi * 4;
+            float r0 = hdrPixels[i], g0 = hdrPixels[i + 1], b0 = hdrPixels[i + 2];
+            float a = hdrPixels[i + 3];
+            // 这一段必须与 ColorSpaceConverter.ConvertScrgbToTarget 的表达式顺序一致；
+            // 任何结合律/交换律改写都可能让 4K 输出出现 1 LSB 漂移。
+            float r1 = r0 * m00 + g0 * m01 + b0 * m02;
+            float g1 = r0 * m10 + g0 * m11 + b0 * m12;
+            float b1 = r0 * m20 + g0 * m21 + b0 * m22;
+
+            ToneMapToSdr(scale, wr, wg, wb, toneParams, r1, g1, b1,
+                out float r, out float g, out float b);
+
+            bytes[i]     = LinearToSrgbByte(b);
+            bytes[i + 1] = LinearToSrgbByte(g);
+            bytes[i + 2] = LinearToSrgbByte(r);
+            bytes[i + 3] = (byte)Math.Clamp((int)(a * 255f + 0.5f), 0, 255);
+        });
+        return bytes;
+    }
+
+    /// <summary>
     /// 同 <see cref="FloatToSRgbBytes"/>，但量化到 **10-bit** 并打包为
     /// **A2R10G10B10**（每像素 4 字节小端：B 占最低 10 位、G 次之、R 再次、A 占最高 2 位）。
     /// </summary>

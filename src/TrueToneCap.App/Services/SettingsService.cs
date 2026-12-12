@@ -503,6 +503,8 @@ public sealed class SettingsService
         //   这条等式由 CorePipelineTests 的「设置白名单 == XAML Tag」逐轴对撞，7 个轴全在内。
         //   默认值一律取 CreateDefaults()，与上面质量轴同一条纪律（不得再写字面量）。
         FitTag(s.ThemeMode, v => s.ThemeMode = v, dft.ThemeMode, "Default", "Light", "Dark", "OLED");
+        // 资源档位白名单；缺键/坏值回落到 Balanced（三档映射见 MainWindow.ApplyResourceMode）
+        FitTag(s.ResourceMode, v => s.ResourceMode = v, dft.ResourceMode, "MemorySaver", "Balanced", "Performance");
         // 2026-11-11 语言自动化：Language 新增 "auto"（跟随系统）档并成为默认，白名单随之
         FitTag(s.Language, v => s.Language = v, dft.Language, "auto", "zh", "en");
         // ═══ 2026-09-15 修复：白名单与 XAML 实际 Tag 不一致 ═══
@@ -519,11 +521,17 @@ public sealed class SettingsService
         // 2026-11-16 LLM 模型预设换代：把旧设置里的 deepseek-chat / gpt-4o-mini / glm-4.7-flash
         // 等已下线或过时的模型名迁移到新预设；未知模型名保持原样（可能来自用户自定义端点）。
         s.LlmModel = TrueToneCap.Core.Services.LlmModelPolicy.Normalize(s.LlmModel, s.LlmEndpoint);
+        // 老配置没有 LlmApiType：按端点主机推断一次并写回；未知/自建端点仍落到 OpenAI Chat。
+        s.LlmApiType = TrueToneCap.Core.Services.LlmApiProtocol.Normalize(s.LlmApiType, s.LlmEndpoint);
         // ═══ 2026-11-03：JPEG 增益图元数据承载方式的白名单 ═══
         // 元数据承载的 FitTag 已删（2026-11-03 二次收口：JPEG 恒写 ISO 21496-1，
         // 不做用户抉择；settings.json 里的遗留键被静默忽略）
         // 2026-11-03：AVIF 的 HDR 承载（Pq=传统底图写 PQ，默认；GainMap=SDR 底图+tmap/ISO 增益图）。
         FitTag(s.AvifHdrMode, v => s.AvifHdrMode = v, dft.AvifHdrMode, "Pq", "GainMap");
+        // 2026-12-11：AVIF 16-bit 的两种合法 Sample Transform recipe（12+4 默认 / 8+8 兼容）。
+        // 先把 "12,4"/"8,8" 等旧写法归一，再走白名单；空值/未知值回落 dft（"12+4"）。
+        s.Avif16BitRecipe = TrueToneCap.Core.Encoding.Avif16BitRecipePolicy.Normalize(s.Avif16BitRecipe);
+        FitTag(s.Avif16BitRecipe, v => s.Avif16BitRecipe = v, dft.Avif16BitRecipe, "12+4", "8+8");
         // ⚠ 2026-09-29 摘掉 "Week"：界面从来没有这一项（Tag 表只有 Year/Month/Day），
         //   归档路径 GetArchivePath 也没有按周的规则（落到 _ ⇒ yyyy-MM，与 Month 同）。
         //   放行它 = 白名单里多一个"选不到、也没有行为"的值，手改配置的人只会看到空白下拉。
@@ -822,6 +830,10 @@ public sealed class SettingsService
         s.BitDepthJpegLi  = FixBitDepth8(s.BitDepthJpegLi);    // jpegli 仅 8-bit（PPM maxval=255），无位深参数
         s.BitDepthJpegXl  = FixBitDepthJxl(s.BitDepthJpegXl);  // 见 FixBitDepthJxl：只有 8 与「>8」两档
         s.BitDepthAvif    = FixBitDepthAvif(s.BitDepthAvif);   // 之后再由 AvifEncoderCapabilities 按编码器协商
+        // AVIF 增益图（tmap）底图仍是单码流，最高 12-bit；16-bit 只适用于传统 PQ 的
+        // Sample Transform（12+4 默认 / 8+8 兼容档）。
+        // 在设置层先收口，避免启动后控件选中 16、下拉却把 16 隐藏 ⇒ 显示与字段各说一套。
+        if (s.AvifHdrMode == "GainMap" && s.BitDepthAvif > 12) s.BitDepthAvif = 12;
         s.BitDepthWebP    = FixBitDepth8(s.BitDepthWebP);      // WebP 容器仅 8-bit
         s.BitDepthTiff    = FixBitDepth8Or16(s.BitDepthTiff);  // TIFF 的 BitsPerSample 只有 8/16 合法
         s.BitDepthGainMap = FixBitDepth8(s.BitDepthGainMap);   // Ultra HDR 的 Base 与增益图均 8-bit
@@ -834,14 +846,15 @@ public sealed class SettingsService
     private static int FixBitDepth(int v) => v is 8 or 10 or 12 or 16 ? v : 8;
 
     /// <summary>
-    /// AVIF 位深：只认 8 / 10 / 12 三档，其余一律收敛到该档。
-    /// <para>为什么不能复用 <see cref="FixBitDepth"/>：它放行 16，而 AVIF 卡片的下拉只有 8/10/12
-    /// （avifenc 的 <c>--depth</c> 上限就是 12）。旧配置里残留的 16 会让
-    /// <c>SetComboByTag</c> 匹配不到 → 下拉停在默认项，<c>_settings</c> 里却仍是 16
-    /// ⇒ 界面显示与实际输出不符，且用户无从察觉。</para>
+    /// AVIF 位深：8 / 10 / 12 / 16 四档；16 不是单码流，走 Sample Transform
+    /// （<c>--depth 12,4</c> 默认，<c>8,8</c> 兼容档，见 <c>Avif16BitRecipe</c>）。
+    /// <para>为什么不能复用 <see cref="FixBitDepth"/>：两者放行集合不同，
+    /// AVIF 卡片的下拉只有 8/10/12/16，而 PNG/JXL 的 16 语义不同；分开收口才能让
+    /// <c>SetComboByTag</c> 与字段始终同档。</para>
     /// </summary>
     private static int FixBitDepthAvif(int v) => v switch
     {
+        >= 16 => 16,
         >= 12 => 12,
         >= 10 => 10,
         _ => 8,

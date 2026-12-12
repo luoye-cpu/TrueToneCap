@@ -144,11 +144,14 @@ public sealed partial class TrayIconManager : IDisposable
     public void MinimizeToTray()
     {
         _window?.AppWindow.Hide();
+        // 托盘隐藏是“长时间空闲”的强信号：CPU 降到 BelowNormal，不跟前台抢。
+        ProcessTuningService.SetTrayHidden(true);
     }
 
     public void Restore()
     {
         if (_window is null) return;
+        ProcessTuningService.SetTrayHidden(false);
         _window.AppWindow.Show(true);
         _window.AppWindow.MoveInZOrderAtTop();
     }

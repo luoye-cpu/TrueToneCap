@@ -105,7 +105,8 @@ public sealed partial class MainWindow : Window
         var tag = (LlmProviderCbo.SelectedItem as ComboBoxItem)?.Tag as string;
         var (endpoint, model) = tag switch
         {
-            // 2026-11-16 供应商预设：只列 OpenAI 兼容 chat/completions 入口。
+            // 2026-12-11 供应商预设：Anthropic/Gemini 改走各自原生协议；
+            // 其余仍是 OpenAI 兼容 chat/completions 入口。
             // 改这里必须同步 MainWindow.xaml 的 LlmProviderCbo/LlmModelCbo 与 OcrServiceTests.LlmProviderTables_AreClosed。
             "DeepSeek" => ("https://api.deepseek.com", "deepseek-flash"),
             "GLM" => ("https://open.bigmodel.cn/api/paas/v4", "glm-5.3-flash"),
@@ -115,8 +116,8 @@ public sealed partial class MainWindow : Window
             "Volcengine" => ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-pro-260915"),
             "MiniMax" => ("https://api.minimax.cn/v1", "MiniMax-M3"),
             "OpenAI" => ("https://api.openai.com/v1", "gpt-5.4-mini"),
-            "Anthropic" => ("https://api.anthropic.com/v1/", "claude-sonnet-5"),
-            "Gemini" => ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash"),
+            "Anthropic" => ("https://api.anthropic.com", "claude-sonnet-5"),
+            "Gemini" => ("https://generativelanguage.googleapis.com", "gemini-3.8-flash"),
             "xAI" => ("https://api.x.ai/v1", "grok-4.7"),
             "Mistral" => ("https://api.mistral.ai/v1", "mistral-large-latest"),
             // 聚合平台：OpenRouter 模型 ID 带 provider 前缀；OpenCode Zen 只选 chat/completions 的模型。
@@ -127,12 +128,40 @@ public sealed partial class MainWindow : Window
         if (tag != "Custom" && !string.IsNullOrEmpty(endpoint))
         {
             LlmEndpointTxt.Text = endpoint;
-            // 自动选中对应模型
+            SetLlmApiTypeTag(tag switch
+            {
+                "Anthropic" => LlmApiProtocol.AnthropicTag,
+                "Gemini" => LlmApiProtocol.GeminiTag,
+                _ => LlmApiProtocol.OpenAiChatTag,
+            });
+            // 自动选中对应模型；若动态列表里暂时没有该模型，先补一项保证界面与配置一致。
+            bool selected = false;
             foreach (ComboBoxItem item in LlmModelCbo.Items)
             {
-                if ((item.Tag as string) == model) { LlmModelCbo.SelectedItem = item; break; }
+                if ((item.Tag as string) == model)
+                {
+                    LlmModelCbo.SelectedItem = item;
+                    selected = true;
+                    break;
+                }
+            }
+            if (!selected)
+            {
+                var item = new ComboBoxItem { Tag = model, Content = model };
+                LlmModelCbo.Items.Add(item);
+                LlmModelCbo.SelectedItem = item;
             }
             LlmModelTxt.Text = model;
+            // 提供商切换要立即写进运行时快照：用户在设置页切完就按热键时，
+            // MainWindow 构造 LlmConfig 读的是 _settings，不是控件。
+            if (_uiReady && _settings is not null)
+            {
+                _settings.LlmEndpoint = endpoint;
+                _settings.LlmApiType = CurrentLlmApiType();
+                _settings.LlmModel = model;
+                SaveSettingsQuiet();
+            }
+            if (_uiReady) _ = RefreshLlmModelsAsync(model, force: true);
         }
     }
 
@@ -140,7 +169,158 @@ public sealed partial class MainWindow : Window
     {
         var tag = (LlmModelCbo.SelectedItem as ComboBoxItem)?.Tag as string;
         if (tag != null && tag != "custom")
+        {
             LlmModelTxt.Text = tag;
+            if (_uiReady && _settings is not null)
+            {
+                _settings.LlmModel = tag;
+                SaveSettingsQuiet();
+            }
+        }
+    }
+
+    // ═══ LLM 接入协议与模型发现 ═══
+    private CancellationTokenSource? _llmModelFetchCts;
+    private string _llmModelFetchKey = "";
+    private bool _suppressLlmModelAutoFetch;
+
+    private string CurrentLlmApiType() =>
+        (LlmApiTypeCbo?.SelectedItem as ComboBoxItem)?.Tag as string
+        ?? LlmApiProtocol.DefaultType;
+
+    private void SetLlmApiTypeTag(string tag)
+    {
+        if (LlmApiTypeCbo is null) return;
+        _suppressLlmModelAutoFetch = true;
+        try { SetComboByTag(LlmApiTypeCbo, LlmApiProtocol.Normalize(tag)); }
+        finally { _suppressLlmModelAutoFetch = false; }
+        UpdateLlmEndpointPlaceholder();
+    }
+
+    private void UpdateLlmEndpointPlaceholder()
+    {
+        if (LlmEndpointTxt is null) return;
+        LlmEndpointTxt.PlaceholderText = LlmApiProtocol.Parse(CurrentLlmApiType(), LlmEndpointTxt.Text) switch
+        {
+            LlmApiType.AnthropicMessages => "https://api.anthropic.com",
+            LlmApiType.Gemini => "https://generativelanguage.googleapis.com",
+            _ => "https://api.openai.com/v1",
+        };
+    }
+
+    private void OnLlmApiTypeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        UpdateLlmEndpointPlaceholder();
+        if (!_uiReady || _suppressLlmModelAutoFetch) return;
+        if (_settings is not null)
+        {
+            _settings.LlmApiType = CurrentLlmApiType();
+            SaveSettingsQuiet();
+        }
+        _ = RefreshLlmModelsAsync(LlmModelTxt?.Text, force: true);
+    }
+
+    private void OnLlmEndpointLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_uiReady) _ = RefreshLlmModelsAsync(LlmModelTxt?.Text);
+    }
+
+    private void OnLlmApiKeyLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_uiReady) _ = RefreshLlmModelsAsync(LlmModelTxt?.Text, force: true);
+    }
+
+    private void OnFetchLlmModelsClick(object sender, RoutedEventArgs e)
+    {
+        _ = RefreshLlmModelsAsync(LlmModelTxt?.Text, force: true);
+    }
+
+    /// <summary>
+    /// 从当前 API 类型 + 端点拉取上游模型列表。同端点/同类型默认只拉一次；
+    /// 换密钥、点按钮或改端点时 force，避免"改了配置却还在看旧列表"。
+    /// </summary>
+    private async Task RefreshLlmModelsAsync(string? preferredModel = null, bool force = false)
+    {
+        if (LlmEndpointTxt is null || LlmModelCbo is null || LlmModelStatusTxt is null) return;
+        string endpoint = LlmEndpointTxt.Text.Trim();
+        if (endpoint.Length == 0)
+        {
+            LlmModelStatusTxt.Text = LocaleManager.Tr("请先填写 API 端点");
+            return;
+        }
+
+        string apiType = CurrentLlmApiType();
+        string fetchKey = apiType + "\n" + endpoint;
+        if (!force && fetchKey == _llmModelFetchKey && LlmModelCbo.Items.Count > 1)
+            return;
+        _llmModelFetchKey = fetchKey;
+
+        _llmModelFetchCts?.Cancel();
+        _llmModelFetchCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _llmModelFetchCts = cts;
+        if (LlmFetchModelsBtn is not null) LlmFetchModelsBtn.IsEnabled = false;
+        LlmModelStatusTxt.Text = LocaleManager.Tr("正在拉取模型列表…");
+
+        try
+        {
+            var result = await LlmApiProtocol.FetchModelsAsync(
+                apiType, endpoint, LlmApiKeyTxt?.Text?.Trim() ?? "", cts.Token);
+            if (cts.IsCancellationRequested) return;
+            if (!string.Equals(endpoint, LlmEndpointTxt.Text.Trim(), StringComparison.Ordinal) ||
+                !string.Equals(apiType, CurrentLlmApiType(), StringComparison.Ordinal))
+                return;   // 请求期间用户又改了配置，本次结果作废
+
+            if (result.Error is not null)
+            {
+                _llmModelFetchKey = "";   // 失败不缓存，下一次交互还能重试
+                LlmModelStatusTxt.Text = LocaleManager.Tr("拉取失败：") + result.Error +
+                    LocaleManager.Tr("；可直接输入模型 ID");
+                return;
+            }
+
+            ApplyLlmModels(result.Models, preferredModel ?? LlmModelTxt?.Text);
+        }
+        catch (OperationCanceledException) { /* 新请求已接管 */ }
+        finally
+        {
+            if (ReferenceEquals(_llmModelFetchCts, cts))
+            {
+                if (LlmFetchModelsBtn is not null) LlmFetchModelsBtn.IsEnabled = true;
+                cts.Dispose();
+                _llmModelFetchCts = null;
+            }
+        }
+    }
+
+    private void ApplyLlmModels(IReadOnlyList<string> upstreamModels, string? preferredModel)
+    {
+        string current = (preferredModel ?? "").Trim();
+        if (current.Length == 0) current = LlmModelTxt?.Text?.Trim() ?? "";
+
+        var models = upstreamModels.ToList();
+        // 当前模型不在上游列表里时也保留一项：用户可能用的是网关别名，不能因为拉列表就静默换模型。
+        if (current.Length > 0 && !models.Any(m => string.Equals(m, current, StringComparison.OrdinalIgnoreCase)))
+            models.Insert(0, current);
+
+        LlmModelCbo.Items.Clear();
+        ComboBoxItem? selected = null;
+        foreach (var model in models)
+        {
+            var item = new ComboBoxItem { Tag = model, Content = model };
+            LlmModelCbo.Items.Add(item);
+            if (string.Equals(model, current, StringComparison.OrdinalIgnoreCase)) selected = item;
+        }
+        var custom = new ComboBoxItem { Tag = "custom", Content = LocaleManager.LlmCustom };
+        LlmModelCbo.Items.Add(custom);
+
+        selected ??= models.Count > 0 ? (ComboBoxItem)LlmModelCbo.Items[0] : custom;
+        LlmModelCbo.SelectedItem = selected;
+        if ((selected.Tag as string) != "custom" && LlmModelTxt is not null)
+            LlmModelTxt.Text = selected.Tag as string ?? LlmModelTxt.Text;
+
+        LlmModelStatusTxt.Text = string.Format(
+            LocaleManager.Tr("已拉取 {0} 个模型"), upstreamModels.Count);
     }
 
     // ═══ 翻译模式切换 ═══
@@ -196,6 +376,9 @@ public sealed partial class MainWindow : Window
             _settings.UseCustomLlm = showLlm;
             SaveSettingsQuiet();   // 同上：翻译模式是用户挑的后端，不能只活在内存里等托盘退出
         }
+
+        // 进入 LLM/视觉模式时自动拉一次上游模型列表；Refresh 内部按“同端点只拉一次”去重。
+        if (_uiReady && showLlm) _ = RefreshLlmModelsAsync(LlmModelTxt?.Text);
     }
 
     // ═══ 离线翻译包（2026-11-11 离线翻译包方案，实施方案 Phase 2/3）═══

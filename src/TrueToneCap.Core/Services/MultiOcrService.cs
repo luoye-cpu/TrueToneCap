@@ -26,9 +26,9 @@ public static class MultiOcrService
     // 6–7 秒。30 分钟仍能在长时间闲置后回收，又不把日常使用的冷启动成本变成常态。
     private static System.Threading.Timer? s_idleTimer;
     private static long s_lastOcrUseTick = Environment.TickCount64;
-    private static readonly TimeSpan s_idleUnloadAfter = ReadIdleUnloadAfter();
+    private static int s_idleUnloadSeconds = ReadIdleUnloadSeconds();
 
-    private static TimeSpan ReadIdleUnloadAfter()
+    private static int ReadIdleUnloadSeconds()
     {
         // 默认 30 分钟；调试/现场验证可用 TTC_OCR_IDLE_UNLOAD_SECONDS=10 缩短，不写死进产品逻辑。
         int seconds = 1800;
@@ -38,11 +38,17 @@ public static class MultiOcrService
             if (int.TryParse(raw, out var parsed) && parsed >= 5 && parsed <= 3600) seconds = parsed;
         }
         catch { }
-        return TimeSpan.FromSeconds(seconds);
+        return seconds;
     }
 
     /// <summary>当前的空闲卸载阈值（仅供诊断/测试读取）。</summary>
-    internal static TimeSpan IdleUnloadAfter => s_idleUnloadAfter;
+    internal static TimeSpan IdleUnloadAfter =>
+        TimeSpan.FromSeconds(System.Threading.Volatile.Read(ref s_idleUnloadSeconds));
+
+    /// <summary>按资源档位调整 OCR 空闲卸载阈值（5s～3600s）。默认 1800s；
+    /// 省内存档 120s。下次空闲检查（最多 30s 后）生效，不会打断正在识别的会话。</summary>
+    public static void SetIdleUnloadAfterSeconds(int seconds)
+        => System.Threading.Volatile.Write(ref s_idleUnloadSeconds, Math.Clamp(seconds, 5, 3600));
 
     /// <summary>当前选中的引擎类型（null = 未选择）。</summary>
     public static OcrEngineType? SelectedEngineType { get; set; }
@@ -190,7 +196,7 @@ public static class MultiOcrService
             null,
             TimeSpan.FromSeconds(30),
             TimeSpan.FromSeconds(30));
-        CoreLog.Info("OCR", $"空闲卸载已启用：连续 {(s_idleUnloadAfter.TotalSeconds < 60 ? $"{s_idleUnloadAfter.TotalSeconds:F0} 秒" : $"{s_idleUnloadAfter.TotalMinutes:F0} 分钟")}无 OCR 则释放 Onnx 会话",
+        CoreLog.Info("OCR", $"空闲卸载已启用：连续 {(IdleUnloadAfter.TotalSeconds < 60 ? $"{IdleUnloadAfter.TotalSeconds:F0} 秒" : $"{IdleUnloadAfter.TotalMinutes:F0} 分钟")}无 OCR 则释放 Onnx 会话",
             LogCategory.OCR);
     }
 
@@ -200,7 +206,7 @@ public static class MultiOcrService
         try
         {
             long idleMs = Environment.TickCount64 - Interlocked.Read(ref s_lastOcrUseTick);
-            if (idleMs < s_idleUnloadAfter.TotalMilliseconds) return;
+            if (idleMs < IdleUnloadAfter.TotalMilliseconds) return;
 
             // 有识别在跑就不动；等下一拍。不能先 Dispose 再等，Dispose 本身会等推理门。
             if (!s_ocrGate.Wait(0)) return;

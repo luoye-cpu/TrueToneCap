@@ -156,6 +156,14 @@ public static class LocaleManager
     public static string Behavior => s_lang == AppLanguage.Chinese ? "行为" : "Behavior";
     public static string AutoStart => s_lang == AppLanguage.Chinese ? "开机自动启动" : "Start with Windows";
     public static string MinimizeTray => s_lang == AppLanguage.Chinese ? "关闭时最小化到托盘" : "Minimize to tray on close";
+    public static string ResourceTitle => s_lang == AppLanguage.Chinese ? "资源占用" : "Resource usage";
+    public static string ResourceModeLabel => s_lang == AppLanguage.Chinese ? "档位" : "Profile";
+    public static string ResourceModeMemorySaver => s_lang == AppLanguage.Chinese ? "省内存（8～16GB / 电池）" : "Memory saver (8–16GB / battery)";
+    public static string ResourceModeBalanced => s_lang == AppLanguage.Chinese ? "均衡（推荐）" : "Balanced (recommended)";
+    public static string ResourceModePerformance => s_lang == AppLanguage.Chinese ? "高性能（32GB+ / 频繁截图）" : "Performance (32GB+ / frequent capture)";
+    public static string ResourceModeHint => s_lang == AppLanguage.Chinese
+        ? "只调缓存保留与回收，不改质量、色度、位深、分辨率或编码器参数。省内存：OCR 2 分钟卸载、WGC 5 秒回收、编码队列 2；均衡：30 分钟 / 20 秒 / 4；高性能：30 分钟 / 60 秒 / 4。"
+        : "Only cache retention and reclaim are tuned; quality, chroma, bit depth, resolution and encoder parameters are unchanged. Memory saver: OCR unload 2 min, WGC reclaim 5 s, encode queue 2; Balanced: 30 min / 20 s / 4; Performance: 30 min / 60 s / 4.";
 
     // ── 日志详细度（Core.LogDetail 三档；档位决定 Debug/Trace 进不进日志文件）──
     // ── 日志详细度（Core.LogDetail 三档；档位决定 Debug/Trace 进不进日志文件）──
@@ -233,8 +241,11 @@ public static class LocaleManager
                 " ⚠ This backend has no compression-effort control (the system MFT exposes none); the dropdown above is disabled.",
             ["AVIF 位深"] = "AVIF bit depth",
             ["位深"] = "Bit depth",
-            ["上限取决于编码器：软件 ≤12-bit，NVENC ≤10-bit，QSV 8-bit；HDR 至少 10-bit。8-bit 源恒输出 8-bit。"] =
-                "The cap follows the encoder: software ≤12-bit, NVENC ≤10-bit, QSV 8-bit; HDR needs at least 10-bit. An 8-bit source always exports 8-bit.",
+            ["软件 ≤16-bit（16-bit 默认 12+4：12-bit 主图 Profile 2；8+8：8-bit 基础主图，Profile 4:2:0=0 / 4:4:4=1 / 4:2:2=2；需支持 Sample Transform 的解码器，旧解码器分别看到 12/8-bit 主图），NVENC ≤10-bit，QSV 8-bit；HDR 至少 10-bit。8-bit 源选高位深只做高位展开，不新增源精度。"] =
+                "Software ≤16-bit (16-bit uses 12+4 by default: 12-bit primary, Profile 2; 8+8: 8-bit base primary, Profile 0/1/2 for 4:2:0/4:4:4/4:2:2; needs a Sample Transform decoder, while legacy decoders see the 12-bit / 8-bit primary respectively), NVENC ≤10-bit, QSV 8-bit; HDR needs at least 10-bit. Choosing a higher depth for an 8-bit source only pads high bits; it adds no source precision.",
+            ["16-bit 扩展"] = "16-bit recipe",
+            ["12+4（默认，12-bit 主图，Profile 2）"] = "12+4 (default, 12-bit primary, Profile 2)",
+            ["8+8（8-bit 基础主图）"] = "8+8 (8-bit base primary)",
             ["JPEG 选项"] = "JPEG options",
             // ── 换格式保底开关（2026-09-29 用户口径：接上保底 + 触发必须告知 + 设置里给开关）──
             // 界面里这两串中文是 XAML 写死的，靠这张表被扫描接管；漏一条就是英文界面下的中文残留。
@@ -294,6 +305,12 @@ public static class LocaleManager
             ["前四项是应用内浮层，始终可见；「Windows 自带通知」不可用时自动回退为浮层。"] =
                 "The first four are in-app overlays and always visible; Windows notifications fall back to an overlay when unavailable.",
             ["启用界面过渡动画（更流畅）"] = "Enable UI transition animations",
+            // ── 资源档位（2026-12-05）──
+            // XAML 静态文案走这张表；三个 ComboBoxItem 的文字由 MainWindow.Localization 逐项覆盖。
+            ["资源占用"] = "Resource usage",
+            ["档位"] = "Profile",
+            ["只调缓存保留与回收，不改质量、色度、位深、分辨率或编码器参数。省内存：OCR 2 分钟卸载、WGC 5 秒回收、编码队列 2；均衡：30 分钟 / 20 秒 / 4；高性能：30 分钟 / 60 秒 / 4。"] =
+                "Only cache retention and reclaim are tuned; quality, chroma, bit depth, resolution and encoder parameters are unchanged. Memory saver: OCR unload 2 min, WGC reclaim 5 s, encode queue 2; Balanced: 30 min / 20 s / 4; Performance: 30 min / 60 s / 4.",
             ["档位越高记录越细，只影响之后写入的行；任何档位都不记录截图文字、图像字节或密钥。"] =
                 "Higher tiers log more detail and only affect lines written afterwards; no tier records screenshot text, image bytes or keys.",
             // 这三条的英文以 ThirdPartyNoticesWindow 的 CardTitleText/CardDescText/CardButtonText
@@ -390,6 +407,18 @@ public static class LocaleManager
             ["引擎"] = "Engine",
             ["目标语言"] = "Target Language",
             ["API 端点"] = "API Endpoint",
+            ["API 类型"] = "API Type",
+            ["OpenAI Chat Completions（兼容）"] = "OpenAI Chat Completions (compatible)",
+            ["OpenAI Responses"] = "OpenAI Responses",
+            ["Anthropic Messages"] = "Anthropic Messages",
+            ["Gemini API"] = "Gemini API",
+            ["拉取模型"] = "Fetch Models",
+            ["正在拉取模型列表…"] = "Fetching models…",
+            ["已拉取 {0} 个模型"] = "{0} models fetched",
+            ["拉取失败："] = "Fetch failed: ",
+            ["；可直接输入模型 ID"] = "; enter a model ID manually",
+            ["请先填写 API 端点"] = "Enter an API endpoint first",
+            ["可填 Base URL、/v1 或完整请求地址；Ollama 填 http://127.0.0.1:11434/v1，LM Studio / one-api 等兼容网关填其 OpenAI 兼容地址。"] = "Accepts a base URL, /v1, or a full request URL. For Ollama use http://127.0.0.1:11434/v1; other compatible gateways such as LM Studio and one-api use their OpenAI-compatible address.",
             ["API 密钥"] = "API Key",
             ["模型"] = "Model",
             ["自定义模型"] = "Custom Model",
@@ -529,7 +558,7 @@ public static class LocaleManager
             ["✅ Ultra HDR (ISO 21496-1)：SDR 查看器显示基础图，HDR 查看器还原完整动态范围。目标色域就是【底图】的色彩空间：Rec.709 或显式 Rec.2020（三件一起搬，底图本身仍是 SDR）。"] = "✅ Ultra HDR (ISO 21496-1): SDR viewers show the base image, HDR viewers restore the full dynamic range. The target gamut IS the base image's colour space - Rec.709 or explicit Rec.2020 (all three travel together; the base image stays SDR).",
             ["✅ 8-bit，容器没有 HDR 通道；质量由 butteraugli 距离控制。默认目标 Rec.709，显式选 Rec.2020 才输出 Rec.2020。"] = "✅ 8-bit, and the container has no HDR channel; quality is driven by the butteraugli distance. The default target is Rec.709 — Rec.2020 is written only when you pick it explicitly.",
             ["✅ Modular 模式对截图最优，支持 HDR 与广色域；16-bit 声明真实精度。"] = "✅ Modular mode is best for screenshots, with HDR and wide-gamut support; 16-bit declares the real precision.",
-            ["✅ 支持 HDR（默认传统 PQ，可切换为增益图档）与广色域；NVENC 硬件加速仅 4:2:0，软件可 4:4:4 与 12-bit。位深与色度按所选编码器生效。"] = "✅ Supports HDR (traditional PQ by default, switchable to a gain-map carrier) and wide gamut; NVENC acceleration is 4:2:0 only, software allows 4:4:4 and 12-bit. Bit depth and chroma follow the selected encoder.",
+            ["✅ 支持 HDR（默认传统 PQ，可切换为增益图档）与广色域；NVENC 硬件加速仅 4:2:0，软件可 4:4:4、12-bit 与 16-bit（12+4 扩展）。位深与色度按所选编码器生效。"] = "✅ Supports HDR (traditional PQ by default, switchable to a gain-map carrier) and wide gamut; NVENC acceleration is 4:2:0 only, software allows 4:4:4, 12-bit and 16-bit (12+4 extension). Bit depth and chroma follow the selected encoder.",
             ["⚠ 仅 8-bit，容器没有 HDR 通道；默认目标 Rec.709，显式选 Rec.2020 才输出 Rec.2020。适合简单分享。"] = "⚠ 8-bit only, and the container has no HDR channel; the default target is Rec.709 and Rec.2020 is written only when you pick it explicitly. Suited to casual sharing.",
             ["✅ TIFF 无损格式，支持 16-bit HDR + ICC 嵌入。适合存档。"] = "✅ Lossless TIFF, supports 16-bit HDR + embedded ICC. Suited to archiving.",
             ["✅ Ultra HDR (ISO 21496-1)。编码基准 = 系统 SDR 白点 "] = "✅ Ultra HDR (ISO 21496-1). Encoding reference = system SDR white point ",

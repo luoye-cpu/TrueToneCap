@@ -241,6 +241,12 @@ public sealed class AppSettingsData
     public bool ShowPreview { get; set; } = true;
     public bool MinimizeToTray { get; set; } = true;
 
+    /// <summary>资源占用档位：MemorySaver / Balanced / Performance。
+    /// <para>只影响“留多少缓存、多久回收、编码排多少”，不改质量、色度、位深、分辨率或编码器参数。
+    /// 具体映射见 MainWindow.ApplyResourceMode：OCR 卸载 2/30 分钟、WGC 空闲 5/20/60 秒、
+    /// 无感编码队列 2/4/4、托盘空闲是否收缩工作集。默认 Balanced = 接近现有行为。</para></summary>
+    public string ResourceMode { get; set; } = "Balanced";
+
     // ── PNG 后缀（提高兼容性） ──
     public bool AvifPngSuffix { get; set; }
     public bool JxlPngSuffix { get; set; }
@@ -274,7 +280,8 @@ public sealed class AppSettingsData
     // ═══ 2026-11-04 用户口径：默认 libaom（原 Auto）═══
     // Auto 会解析到硬件（NVENC/QSV），而硬件路只支持 4:2:0、≤10-bit —— 与新的默认色度
     // 4:4:4 直接冲突：选了 444 也会被能力协商降回 420，用户看到的是"设了不生效"。
-    // 软件 avifenc(libaom) 支持 420/422/444 全色度与 ≤12-bit，是唯一能兑现 444 的路径，
+    // 软件 avifenc(libaom) 支持 420/422/444 全色度与 ≤12-bit 单码流、16-bit 走 12+4 扩展，
+    // 是唯一能兑现 444/16-bit 的路径，
     // 因此把它定为默认。想用硬件加速的用户仍可显式选（届时色度会按其能力协商并提示）。
     public string AvifEncoder { get; set; } = "LibAom";
 
@@ -336,6 +343,8 @@ public sealed class AppSettingsData
     public int BitDepthJpegLi { get; set; } = 8;
     public int BitDepthJpegXl { get; set; } = 10;
     public int BitDepthAvif { get; set; } = 10;
+    /// <summary>AVIF 16-bit Sample Transform recipe：默认 12+4（12-bit 主图，Profile 2）；8+8 为 8-bit 基础主图（Profile 随色度 0/1/2），旧 8-bit 解码器兼容。</summary>
+    public string Avif16BitRecipe { get; set; } = "12+4";
     public int BitDepthWebP { get; set; } = 8;
     public int BitDepthTiff { get; set; } = 8;
     public int BitDepthGainMap { get; set; } = 8;
@@ -402,6 +411,9 @@ public sealed class AppSettingsData
     public bool UseCustomLlm { get; set; }
     public string TranslationMode { get; set; } = "Free";
     public string LlmEndpoint { get; set; } = "";
+    /// <summary>LLM 接入协议（OpenAiChat / OpenAiResponses / Anthropic / Gemini）。
+    /// 空值按端点主机推断，老配置仍走 OpenAI Chat。</summary>
+    public string LlmApiType { get; set; } = "";
     /// <summary>LLM API Key。
     /// ⚠ 明文不进 settings.json —— 由 SettingsService 转存至 SecretStore（DPAPI 加密）。</summary>
     [JsonIgnore]

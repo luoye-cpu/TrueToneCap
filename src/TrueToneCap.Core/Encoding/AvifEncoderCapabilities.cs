@@ -37,10 +37,11 @@ public enum AvifEncoderKind
 /// <param name="Supports420">是否支持 4:2:0。</param>
 /// <param name="Supports422">是否支持 4:2:2。</param>
 /// <param name="Supports444">是否支持 4:4:4。</param>
-/// <param name="MaxBitDepth">该编码器可达的位深上限。SDR 路径取 min(MaxBitDepth, 12)；
+/// <param name="MaxBitDepth">该编码器可达的位深上限。SDR 路径取 min(MaxBitDepth, 16)；
 /// HDR 路径以 <see cref="AvifEncoderCapabilities.HdrBitDepth"/> 为**下限**、以本值为上限
 /// （见 <see cref="AvifEncoderCapabilities.HdrBitDepthFor"/>）—— 2026-09-25 前 HDR 被无条件钉在 10，
-/// 于是声明了 12 的软件编码器在 HDR 下永远选不到 12。</param>
+/// 于是声明了 12 的软件编码器在 HDR 下永远选不到 12。软件 16 走 AVIF 1.2 的
+/// Sample Transform（12+4 默认 / 8+8 8-bit 基础主图）。</param>
 /// <param name="UiNote">只有这个编码器才成立的使用限制，供<b>灰字提示行</b>显示。
 /// 2026-09-25（用户口径）：下拉项文字只留编码器名，"软件/硬件""固定码率"这类说明一律走灰字，
 /// 所以它们必须有个结构化的存放处，而不是塞回 <paramref name="DisplayName"/> 的括号里。</param>
@@ -61,14 +62,16 @@ public static class AvifEncoderCapabilities
         {
             // 软件：色度与位深最灵活，代价是速度
             // 注：MaxBitDepth 是"该编码器可达的位深上限"，两条路径的实际取值不同：
-            //   · SDR：min(MaxBitDepth, 12)。软件靠 avifenc 的 --depth 对 PNG 输入升采样；
+            //   · SDR：min(MaxBitDepth, 16)。软件 8/10/12 用 avifenc 的 --depth；
+            //     16 用 AVIF 1.2 的 Sample Transform（--depth 12,4 默认 / 8,8 兼容档，
+            //     12-bit 或 8-bit 主图 + 隐藏残差图，解码合成 16-bit）；
             //     NVENC 靠 outputBitDepth（2026-09-17 接通，8-bit 输入由硬件升到 10-bit）；
             //     QSV/MFT 仍受 NV12 输入限制 → 8。
-            //   · HDR：恒 10（avifenc --depth 10 硬编码），与编码器种类无关。
+            //   · HDR：至少 10，上限同样由软件 12/16、硬件 10 决定。
             // 分场景协商见 SdrBitDepthFor / HdrBitDepth。
             [AvifEncoderKind.LibAom] = new(
                 AvifEncoderKind.LibAom, "libaom", IsHardware: false,
-                Supports420: true, Supports422: true, Supports444: true, MaxBitDepth: 12),
+                Supports420: true, Supports422: true, Supports444: true, MaxBitDepth: 16),
 
             // ═══ SVT-AV1：本机【实测】能力（2026-09-19，内嵌 avifenc 换成自编译的 aom+svt 构建）═══
             // 判据（两条互相独立，都要求"读回 == 请求"）：
@@ -94,10 +97,10 @@ public static class AvifEncoderCapabilities
                 Supports420: true, Supports422: false, Supports444: false, MaxBitDepth: 10),
 
             // avifenc 通用软件入口：不传 --codec，由 avifenc 自选（本机解析到 aom）
-            // ⇒ 实测与 LibAom 同档：420/422/444 全色度、≤12-bit（2026-09-19 实测确认）
+            // ⇒ 实测与 LibAom 同档：420/422/444 全色度、≤12-bit 单码流；16-bit 走 12+4/8+8 Sample Transform
             [AvifEncoderKind.Avifenc] = new(
                 AvifEncoderKind.Avifenc, "avifenc（软件 · 由 avifenc 自选编码器）", IsHardware: false,
-                Supports420: true, Supports422: true, Supports444: true, MaxBitDepth: 12),
+                Supports420: true, Supports422: true, Supports444: true, MaxBitDepth: 16),
 
             // 硬件：快，但受输入格式限制
             // NVENC：AV1 硬件编码器仅支持 4:2:0（NVENC Application Note 官方能力表：
@@ -202,8 +205,9 @@ public static class AvifEncoderCapabilities
     // （NativeAvifEncoder.GetDepthArg + SDR 路径拼 --depth）。注释与实现相反比没注释更危险 ——
     // 后来者会按注释去"修正"正确代码。改位深相关实现时必须同步本段。
 
-    /// <summary>SDR 路径位深的**全局上限** —— avifenc 的 <c>--depth</c> 只接受 8 / 10 / 12。</summary>
-    public const int SdrMaxBitDepth = 12;
+    /// <summary>SDR 路径位深的**全局上限**：软件 avifenc 8/10/12，16 走 AVIF 1.2 的
+    /// <c>--depth 12,4</c> Sample Transform；硬件 NVENC 10、QSV 8 由各自能力表钳制。</summary>
+    public const int SdrMaxBitDepth = 16;
 
     /// <summary>
     /// HDR 路径位深的<b>下限</b>（不是恒定值）：PQ 曲线在 8/10-bit 下会明显分层，故 HDR 至少 10-bit。
@@ -256,15 +260,14 @@ public static class AvifEncoderCapabilities
     /// "用户主动要 422/444"这一种情形 —— 而那种情形下硬件本来也给不出 422/444
     /// （NVENC 恒 4:2:0，见交接 §26.7；QSV 输入是 NV12）。届时慢是软件编码器的固有代价，
     /// 快与广色度不可兼得，交给用户在下拉里选，而不是 Auto 替他悄悄砍掉一半色度。</para>
-    /// <para><b>位深不参与过滤</b>（与色度的差别是真实的）：位深的合法集合取决于场景
-    /// （HDR 恒 10；SDR 软件 10/12、硬件 8/10），而本函数没有 hdr 上下文，
-    /// <paramref name="wantBitDepth"/> 只是用户请求值 ⇒ 过滤会拿错口径，
-    /// 仍由 <see cref="NegotiateBitDepth"/> 在场景确定后钳制。
-    /// 色度则请求值即目标值，协商只是改像素 ⇒ 才值得在分派阶段就让开。</para>
-    /// </summary>
+    /// <para><b>位深参与第一轮过滤</b>（2026-12-06 用户口径：高精度优先）：请求 12/16-bit 时，
+    /// 不把只能到 10-bit 的 NVENC 选成 Auto 落点；否则管线只能在事后把 12 协商成 10，
+    /// 用户看到的是“选了高精度、实际被降了一档”。请求 ≤10-bit 时硬件仍优先。
+    /// 若没有后端能满足请求（例如只有 NVENC 可用），仍按第二轮兜底并在管线层如实提示，
+    /// Auto 绝不因为参数高而失败。</para>
     /// <param name="isAvailable">外部提供的可用性探测（通常是各后端的 IsAvailable）。</param>
     /// <param name="wantChroma">期望色度；用于过滤 —— 只保留 <see cref="NegotiateChroma"/> 不会改动它的那些种类。</param>
-    /// <param name="wantBitDepth">保留形参以表达调用意图；不参与过滤（理由见 remarks）。</param>
+    /// <param name="wantBitDepth">期望位深；第一轮要求后端上限 ≥ min(请求, 12)，避免高精度请求落到低上限后端。</param>
     public static AvifEncoderKind PickAuto(
         Func<AvifEncoderKind, bool> isAvailable, string wantChroma, int wantBitDepth)
     {
@@ -293,19 +296,53 @@ public static class AvifEncoderCapabilities
 
         // 与协商同源：未知/缺失色度按 420 处理（否则"未知值"会把所有编码器都过滤光）。
         var want = NormalizeChroma(wantChroma);
+        // 请求 16 时目标仍是 avifenc 的 12 上限；不能因为 16 > 所有后端就直接进入兜底。
+        int wantDepth = Math.Min(wantBitDepth, SdrMaxBitDepth);
 
-        // 第一轮：可用 且 色度能原样编出来 ⇒ 才是"不需要降级"的选择。
+        // 第一轮：可用 且 色度/位深都能原样编出来 ⇒ 才是"不需要降级"的选择。
         foreach (var kind in Order())
-            if (isAvailable(kind) && NegotiateChroma(kind, want) == want)
+            if (isAvailable(kind)
+                && NegotiateChroma(kind, want) == want
+                && SdrBitDepthFor(kind) >= wantDepth)
                 return kind;
 
-        // 第二轮：没人满足该色度（例如只有硬件却请求 444）⇒ 仍取第一个可用的，
-        // 由 NegotiateChroma / NegotiateBitDepth 降级、上层如实提示。
+        // 第二轮：没有后端同时满足色度+位深（例如只装了 QSV 却请求 444/12）⇒
+        // 仍取第一个可用的，由 NegotiateChroma / NegotiateBitDepth 降级、上层如实提示。
         // Auto 从不因"参数太高"而失败，只是不再"无条件优先硬件"。
         foreach (var kind in Order())
             if (isAvailable(kind)) return kind;
 
         return AvifEncoderKind.LibAom;   // 一个都不可用时的兜底
+    }
+
+    /// <summary>
+    /// 把用户显式选择的编码器解析成“能不降请求位深就尽量不降”的落点。
+    /// <para>与 <see cref="PickAuto"/> 的区别：Auto 本来就没有“用户指定”语义，
+    /// 而手动选中 NVENC/QSV/SVT 后，如果它的位深上限低于请求值，不能直接让
+    /// <see cref="NegotiateBitDepth"/> 把 12 钳成 10 —— 那正是本轮要消灭的静默降精度。
+    /// 优先换到能覆盖请求位深的软件后端；若本机确实没有这样的后端，则保留原选择，
+    /// 由管线按真实上限协商并明确提示。</para>
+    /// <para>只处理位深，不改色度：色度仍由调用方的 NegotiateChroma 负责，
+    /// 以免这里和既有色度协商各算一次。</para>
+    /// </summary>
+    public static AvifEncoderKind ResolveForDepth(
+        AvifEncoderKind kind, Func<AvifEncoderKind, bool> isAvailable, string wantChroma, int wantBitDepth)
+    {
+        if (kind == AvifEncoderKind.Auto)
+            return PickAuto(isAvailable, wantChroma, wantBitDepth);
+
+        // 软件全精度后端：不做位深替换（16 由 avifenc 的 --depth 12,4 兑现，不按单码流 12 协商）
+        if (kind is AvifEncoderKind.LibAom or AvifEncoderKind.Avifenc)
+            return kind;
+
+        int wantDepth = Math.Min(wantBitDepth, SdrMaxBitDepth);
+        if (SdrBitDepthFor(kind) >= wantDepth)
+            return kind;
+
+        var replacement = PickAuto(isAvailable, wantChroma, wantBitDepth);
+        return replacement != kind && SdrBitDepthFor(replacement) >= wantDepth
+            ? replacement
+            : kind;
     }
 
     /// <summary>

@@ -104,6 +104,7 @@ public static class AvifHardwareProbe
     /// <summary>对单个后端执行一次 64×64 实测编码，验证输出 AVIF 文件有效。</summary>
     private static bool ProbeSingle(AvifEncoderBackend backend, byte[] bgra, int w, int h)
     {
+        string? tmpPath = null;
         try
         {
             var encoder = AvifEncoderSelector.Select(backend);
@@ -114,7 +115,7 @@ public static class AvifHardwareProbe
             }
 
             // 随机文件名：固定名可被同主机低权限用户预置硬链接（TOCTOU）
-            var tmpPath = Path.Combine(Path.GetTempPath(), $"ttc_avif_probe_{backend}_{Guid.NewGuid():N}.avif");
+            tmpPath = Path.Combine(Path.GetTempPath(), $"ttc_avif_probe_{backend}_{Guid.NewGuid():N}.avif");
             // 使用 Task.Run 确保编码在线程池上运行，可直接 .GetAwaiter().GetResult()
             var task = Task.Run(() => encoder.EncodeAsync(bgra, w, h, 30, tmpPath, CancellationToken.None));
             if (!task.Wait(TimeSpan.FromSeconds(5)))
@@ -125,12 +126,10 @@ public static class AvifHardwareProbe
                 CoreLog.Warn("AvifProbe", $"{backend}: timeout after 5s，等待任务收尾后判为不可用", LogCategory.Encoding);
                 try { task.Wait(TimeSpan.FromSeconds(15)); }
                 catch { /* 任务自身异常已在委托内消化 */ }
-                try { File.Delete(tmpPath); } catch { }
                 return false;
             }
 
             bool valid = File.Exists(tmpPath) && new FileInfo(tmpPath).Length > 100;
-            try { File.Delete(tmpPath); } catch { }
 
             // ═══ 2026-09-15 修复：文件有效 ≠ 真的用了硬件 ═══
             // 后端在任一步失败时都会回退 libaom，并**照样写出一个有效 AVIF 文件**，
@@ -163,6 +162,12 @@ public static class AvifHardwareProbe
         {
             CoreLog.Warn("AvifProbe", $"{backend}: 探测异常 → 判为不可用", ex, LogCategory.Encoding);
             return false;
+        }
+        finally
+        {
+            // 异常/超时/成功都走同一处清理：原先 catch 路径不删，探测失败会留孤儿 AVIF。
+            if (tmpPath is not null)
+                try { File.Delete(tmpPath); } catch { }
         }
     }
 

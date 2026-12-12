@@ -195,7 +195,8 @@ public static class NativeAvifEncoder
     public static void Encode(byte[] bgra, int w, int h, string path,
         int crf, bool isHdr, string chroma = "444", int bitDepth = 10, byte[]? iccProfile = null,
         string? colorSpaceTag = null, string codec = "Auto",
-        CompressionEffort effort = CompressionEffort.Balanced)
+        CompressionEffort effort = CompressionEffort.Balanced,
+        Avif16BitRecipe recipe = Avif16BitRecipe.Depth12Plus4)
     {
         if (!IsAvailable)
             throw new DllNotFoundException("[AVIF] avifenc 不可用 请将 avifenc.exe 放入 native/ 目录");
@@ -211,7 +212,7 @@ public static class NativeAvifEncoder
         // 本路径输入是 8-bit PNG，故传 --depth 10/12 即可让 avifenc 升采样输出高位深。
         // HDR 不经本方法：现行 HDR 的 avifenc 兜底路是 EncodeFile + 16-bit PNG 中转（见 FormatEncoders
         // 的 HDR 分支），下面这两处调用都写 isHdr: false ⇒ 这里的位深只服务 SDR 升位深。
-        string depthArg = isHdr ? "" : GetDepthArg(bitDepth);
+        string depthArg = isHdr ? "" : GetDepthArg(bitDepth, recipe);
 
         // ICC 参数（仍需临时文件，avifenc 不支持 stdin ICC）
         // 能不能嵌只问一个地方：FormatHelper.IsEmbeddableIcc（与 cjxl 路径同判据，见 §31.3-9）
@@ -273,13 +274,19 @@ public static class NativeAvifEncoder
     }
 
     /// <summary>
-    /// SDR 路径的 <c>--depth</c> 参数（avifenc 只接受 8 / 10 / 12）。
-    /// <para>8-bit 不传参（沿用 avifenc 默认）；&gt;12 的请求（设置里可能出现 16）一律钳到 12。</para>
+    /// SDR/HDR 路径的 <c>--depth</c> 参数（avifenc 单个码流只接受 8 / 10 / 12）。
+    /// <para>8-bit 不传参（沿用 avifenc 默认）。16-bit 使用 AVIF 1.2 的
+    /// Sample Transform 位深扩展，按 <paramref name="recipe"/> 二选一：
+    /// <c>12,4</c> = 12-bit 主图 + 4-bit 差值（默认；主图 AV1 Profile 2）；
+    /// <c>8,8</c> = 8-bit 主图 + 8-bit 差值（主图 Profile 4:2:0=0 / 4:4:4=1 / 4:2:2=2，旧 8-bit 解码器兼容）。
+    /// 两条都是规范定义的 16-bit 容器/解码结果，不是单码流 16-bit AV1（AV1 本身只到 12-bit）。</para>
     /// <para>钳制口径交给 <see cref="FormatHelper.AvifContainerDepth"/> 作单一事实源：
     /// 2026-09-19 起 16-bit PNG 中转也要按<b>同一档</b>量化，两处各算一次会前后不一致。</para>
     /// </summary>
-    public static string GetDepthArg(int bitDepth)
+    public static string GetDepthArg(int bitDepth, Avif16BitRecipe recipe = Avif16BitRecipe.Depth12Plus4)
     {
+        if (bitDepth >= 16)
+            return recipe == Avif16BitRecipe.Depth8Plus8 ? "--depth 8,8" : "--depth 12,4";
         int depth = FormatHelper.AvifContainerDepth(bitDepth);
         return depth <= 8 ? "" : $"--depth {depth}";   // 8-bit：avifenc 默认，无需显式指定
     }
@@ -390,14 +397,15 @@ public static class NativeAvifEncoder
     public static void EncodeFile(string pngPath, string avifPath, int crf, byte[]? cicp = null,
         string? colorSpaceTag = null, float peakNits = 0, string chroma = "444", string codec = "Auto",
         int bitDepth = 8, byte[]? iccProfile = null,
-        CompressionEffort effort = CompressionEffort.Balanced)
+        CompressionEffort effort = CompressionEffort.Balanced,
+        Avif16BitRecipe recipe = Avif16BitRecipe.Depth12Plus4)
     {
         if (!IsAvailable)
             throw new DllNotFoundException("[AVIF] avifenc 不可用");
 
         var exePath = NativeLibraryResolver.GetExePath("avifenc.exe");
         string args = BuildAvifencArgs(crf, chroma, cicp, colorSpaceTag, peakNits, codec, bitDepth,
-            iccProfile, effort, out string? tmpIccPath);
+            iccProfile, effort, recipe, out string? tmpIccPath);
 
         // ═══ 2026-11-08: P0 Security Fix - Sanitize all file paths before encoding ═══
         var (safePngPath, safeAvifPath) = Core.Security.PathSanitizer.SanitizePair(pngPath, avifPath);
@@ -437,6 +445,7 @@ public static class NativeAvifEncoder
     /// <paramref name="tmpIccPath"/> 非 null 时调用方负责在 finally 里删除。</para></summary>
     private static string BuildAvifencArgs(int crf, string chroma, byte[]? cicp, string? colorSpaceTag,
         float peakNits, string codec, int bitDepth, byte[]? iccProfile, CompressionEffort effort,
+        Avif16BitRecipe recipe,
         out string? tmpIccPath)
     {
         int q = CrfToQuality(crf);
@@ -460,7 +469,7 @@ public static class NativeAvifEncoder
             // ⇒ 会出现"管线算出 12-bit、命令行仍给 10-bit"的静默改参数。
             // 形参 bitDepth 默认 8 ⇒ Math.Max 兜到 10，不传位深的老调用行为不变（刻意保留的兼容点）。
             if (hdr)
-                cicpArgs += $" {GetDepthArg(Math.Max(bitDepth, AvifEncoderCapabilities.HdrBitDepth))}";
+                cicpArgs += $" {GetDepthArg(Math.Max(bitDepth, AvifEncoderCapabilities.HdrBitDepth), recipe)}";
         }
         else if (!string.IsNullOrEmpty(colorSpaceTag))
         {
@@ -498,8 +507,8 @@ public static class NativeAvifEncoder
 
         // ═══ 2026-10-08 修复(P1①): SDR ≥10-bit 分支补传 --depth ═══
         // 此前 16-bit PNG 中转后未传位深 → avifenc 默认按 8-bit 处理高位深输入。
-        // 复用 GetDepthArg：8-bit 不传（默认），10/12 钳到 avifenc 上限 12。
-        string depthArg = bitDepth > 8 ? " " + GetDepthArg(bitDepth).Trim() : "";
+        // 复用 GetDepthArg：8-bit 不传（默认），10/12 走 --depth；16 走 --depth 12,4。
+        string depthArg = bitDepth > 8 ? " " + GetDepthArg(bitDepth, recipe).Trim() : "";
 
         // 「最小体积」档的 libaom 高级选项（tune=ssim）。前导空格按本文件既有约定手工加
         // （iccArg/clliArg/depthArg 都是这个形状），空串时不留多余空格。
@@ -546,14 +555,15 @@ public static class NativeAvifEncoder
     public static void EncodeStdin16(byte[] bgra16, int w, int h, string avifPath, int crf,
         byte[]? cicp = null, string? colorSpaceTag = null, float peakNits = 0, string chroma = "444",
         string codec = "Auto", int bitDepth = 10, byte[]? iccProfile = null,
-        CompressionEffort effort = CompressionEffort.Balanced, bool omitAlpha = false)
+        CompressionEffort effort = CompressionEffort.Balanced, bool omitAlpha = false,
+        Avif16BitRecipe recipe = Avif16BitRecipe.Depth12Plus4)
     {
         if (!IsAvailable)
             throw new DllNotFoundException("[AVIF] avifenc 不可用");
 
         var exePath = NativeLibraryResolver.GetExePath("avifenc.exe");
         string args = BuildAvifencArgs(crf, chroma, cicp, colorSpaceTag, peakNits, codec, bitDepth,
-            iccProfile, effort, out string? tmpIccPath);
+            iccProfile, effort, recipe, out string? tmpIccPath);
         FormatHelper.ValidateNativePath(avifPath, nameof(avifPath));
         var safeAvifPath = Core.Security.PathSanitizer.SanitizeForEncoding(avifPath);
         string arguments = $"{args} --stdin --input-format png \"{safeAvifPath}\"".Trim();

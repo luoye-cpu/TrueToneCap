@@ -45,9 +45,9 @@ public sealed class PngEncoder : ImageEncoder
                     ct.ThrowIfCancellationRequested();
                     var csTag = FormatHelper.HdrDeclarableTag(s);
                     int hdrBitDepth = s.OutputBitDepth switch { 10 => 10, 12 => 12, _ => 16 };
-                    // HdrToPq16 直接量化到目标位深，再左对齐到 16-bit 容器
-                    var p16 = FormatHelper.HdrToPq16(f, csTag, hdrBitDepth);
-                    var bgra16 = FormatHelper.Rgba16ToBgra16Bytes(p16, f.Width, f.Height);
+                    // HdrToPq16 直接量化到目标位深，再左对齐到 16-bit 容器；
+                    // 2026-12-05：PQ 打包与 RGBA→BGRA16 大端融合成一趟（少一份 63MB ushort[]）
+                    var (bgra16, _) = FormatHelper.HdrToPq16BgraBytes(f, csTag, hdrBitDepth);
                     byte[] cicp = FormatHelper.BuildHdrCicp(csTag); // PQ transfer=16, matrix=identity（PNG 存 RGB 采样）
                     // ═══ 2026-08-09 修复: HDR 不嵌 ICC ═══
                     // PNG 3.0 规范: cICP 优先于 iCCP。嵌入的 iCCP (标准 ICC, sRGB TRC)
@@ -207,7 +207,8 @@ public sealed class JpegXlEncoder : ImageEncoder
                     EncoderFallbackNotifier.LastReason =
                         $"HDR JPEG XL 的容器位深恒为 16-bit（PQ 走 16-bit 中转，cjxl 按输入位深输出）"
                         + $"⇒ 本张未按所选的 {s.OutputBitDepth}-bit 输出";
-                var pq16 = FormatHelper.HdrToPq16(f, csTag, 16);
+                // 2026-12-05：PQ 量化、BGRA16 大端打包、峰值统计同一趟完成
+                var (pq16Bgra, contentPeakPq16) = FormatHelper.HdrToPq16BgraBytes(f, csTag, 16);
                 // ═══ 2026-08-10 修复(2): intensity_target = 显示器 HDR 峰值 ═══
                 // 截图内容的主控目标 = 源显示器 (截的就是显示器显示的)。
                 // PQ 是绝对亮度编码 (码值→绝对 nits), intensity_target 语义 =
@@ -221,7 +222,7 @@ public sealed class JpegXlEncoder : ImageEncoder
                 // 正确: 显示器峰值 (DisplayMaxNits 系统检测优先) + 内容峰值兜底防 clip
                 float intensityTarget = s.ToneMappingParams.DisplayMaxNits;
                 if (intensityTarget <= 0f) intensityTarget = 1000f; // 兜底: HDR 显示器常见峰值
-                float contentPeak = FormatHelper.ComputePeakNits(pq16);
+                float contentPeak = contentPeakPq16;
                 if (intensityTarget < contentPeak) intensityTarget = contentPeak;
                 // ═══ 2026-08-09 修复: JXL HDR 不嵌 ICC ═══
                 // `-x color_space=Rec2100PQ` 已声明 BT.2020 + PQ + intensity_target。
@@ -248,7 +249,7 @@ public sealed class JpegXlEncoder : ImageEncoder
                 byte[]? jxlIcc = csTag is "DisplayP3" or "DCI_P3"
                     ? ColorManagement.ColorProfileProvider.GetHdrStandardIccProfile(csTag)
                     : null;
-                NativeJxlEncoder.EncodeHdr(pq16, f.Width, f.Height, path, s.Quality, jxlIcc, intensityTarget, csTag, s.ChromaSubsampling, s.Effort);
+                NativeJxlEncoder.EncodeHdrBgra16(pq16Bgra, f.Width, f.Height, path, s.Quality, jxlIcc, intensityTarget, csTag, s.ChromaSubsampling, s.Effort);
             }, ct);
         }
         else
@@ -285,9 +286,9 @@ public sealed class JpegXlEncoder : ImageEncoder
                 // 标签却说只有 10/12 位有效"。cjxl 读不读 sBIT 决定这些低位的命运：不读 ⇒ 与 AVIF 那条
                 // 路等价；读并按左对齐解释 ⇒ 直接误缩放。按请求位深量化再左对齐后，两种读法拿到的都是
                 // 同一组 10/12-bit 值 ⇒ 语义不再取决于外部二进制的内部实现。
-                // 映射与 AVIF 组 B 同源（≤8→8、≥12→12、其余→10）；JXL 容器本身支持 16-bit
-                // （avifenc 只到 12），故 ≥16 保留 16。TIFF/PNG 不在此列：前者 BPS 恒 16、
-                // 后者的 sBIT 台阶取整发生在同一个容器写入里，容器与像素本来就一致。
+                // 映射与 AVIF 组 B 同源（≤8→8、≥12→12、其余→10）；JXL 容器本身支持 16-bit，
+                // 故 ≥16 保留 16。AVIF 的 16-bit 则走 12+4 扩展，不在单码流里。TIFF/PNG 不在此列：
+                // 前者 BPS 恒 16、后者的 sBIT 台阶取整发生在同一个容器写入里，容器与像素本来就一致。
                 int jxlDepth = s.OutputBitDepth >= 16 ? 16 : FormatHelper.AvifContainerDepth(s.OutputBitDepth);
                 var px16 = FormatHelper.PrepareSdr16Pixels(f, s, jxlDepth);
                 await Task.Run(() =>
@@ -389,7 +390,16 @@ public sealed class AvifEncoder : ImageEncoder
                 // NVENC 已支持真 10-bit 输入（ARGB10）+ outputBitDepth=10；容器元数据由
                 // WriteAvif 的 colr(nclx) 按 PQ(transfer=16) 声明（码流级 CDI 驱动不写，实测）。
                 // 失败回退 avifenc 软件路径（16-bit PNG 中转），下方既有逻辑不变。
-                if (s.AvifEncoderKind is AvifEncoderKind.Nvenc or AvifEncoderKind.Auto)
+                // ═══ 2026-12-06：高精度请求不再交给只能到 10-bit 的硬件 ═══
+                // 用户选 12-bit（或设置里遗留 16）时，NVENC 固定只能 outputBitDepth=10，
+                // 先走硬件等于把源精度从 12/16 静默压到 10。这里只让 10-bit（含以下）且
+                // 4:2:0 的请求走硬件；12-bit 直接走 avifenc 的 16-bit PNG 中转。
+                // Auto 在 BuildEncodingSettings 已按同一能力表解析成 libaom，这里是第二道闸。
+                bool hwEligible =
+                    s.AvifEncoderKind is AvifEncoderKind.Nvenc or AvifEncoderKind.Auto
+                    && s.OutputBitDepth <= AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Nvenc)
+                    && s.ChromaSubsampling == "420";
+                if (hwEligible)
                 {
                     try
                     {
@@ -422,19 +432,26 @@ public sealed class AvifEncoder : ImageEncoder
                             $"NVENC 的 HDR 直通抛出异常（{ex.GetType().Name}）⇒ 已改由 avifenc 软件编码";
                     }
                 }
+                else if (s.AvifEncoderKind == AvifEncoderKind.Nvenc)
+                {
+                    EncoderFallbackNotifier.LastReason =
+                        $"{s.OutputBitDepth}-bit / {s.ChromaSubsampling} 超出 NVENC 的 HDR 10-bit 4:2:0 能力"
+                        + " ⇒ 已改由 avifenc 软件编码（位深/色度按本次设置保留）";
+                    CoreLog.Info("AVIF HDR", EncoderFallbackNotifier.LastReason, LogCategory.Encoding);
+                }
                 // 量化位深 = 上游按编码器能力协商出的结果（HDR 下限 10，libaom 可到 12）。
                 // 2026-09-25 前这里是字面量 10，而能力表给 libaom 声明的是 MaxBitDepth:12 ⇒
                 // "选了 12 也只给 10"，且这个 10 在管线 / 量化 / avifenc 命令行各写了一遍。
                 int hdrDepth = s.OutputBitDepth;
-                var p16 = FormatHelper.HdrToPq16(f, csTag, hdrDepth);
-                var bgra16 = FormatHelper.Rgba16ToBgra16Bytes(p16, f.Width, f.Height);
+                // 2026-12-05：PQ 量化、BGRA16 大端打包、峰值码值统计同一趟完成
+                var (bgra16, peakPq16) = FormatHelper.HdrToPq16BgraBytes(f, csTag, hdrDepth);
                 byte[] cicpHdr = FormatHelper.BuildHdrCicp(csTag); // PQ transfer=16, matrix=identity（AVIF 侧换成 9，见 FormatHelper.AvifMatrixCoefficients）
                 // ═══ 2026-08-09 修复: HDR 不嵌 ICC (同 PNG, CICP 优先声明) ═══
                 byte[]? iccHdr = null;
                 // ═══ 2026-08-10 修复: AVIF HDR clli = 显示器 HDR 峰值 (同 JXL) ═══
                 // MaxCLL 语义 = 内容亮度上限 = 显示器峰值。恒 10000 → SDR 内容极暗。
                 // 2026-09-20：这条口径搬进 FormatHelper.AvifHdrPeakNits，硬件路用同一个函数。
-                float peakNits = FormatHelper.AvifHdrPeakNits(s, FormatHelper.ComputePeakNits(p16));
+                float peakNits = FormatHelper.AvifHdrPeakNits(s, peakPq16);
                 // ═══ 2026-09-17→18：HDR 的色度与编码器选择真实生效 ═══
                 // 色度：直通用户设置；编码器：上方已优先尝试 NVENC 硬件直通（PQ 10-bit + colr PQ 声明）；
                 //   走到这里说明硬件不可用或用户明确选了软件 —— avifenc 16-bit PNG 兜底
@@ -446,7 +463,8 @@ public sealed class AvifEncoder : ImageEncoder
                     cicp: cicpHdr, colorSpaceTag: csTag, peakNits: peakNits,
                     chroma: s.ChromaSubsampling,
                     codec: AvifEncoderSelector.ResolveAvifencCodec(s.AvifEncoderKind),
-                    bitDepth: hdrDepth, iccProfile: iccHdr, effort: s.Effort);
+                    bitDepth: hdrDepth, iccProfile: iccHdr, effort: s.Effort,
+                    recipe: s.Avif16BitRecipe);
             }, ct);
         }
         else
@@ -459,7 +477,11 @@ public sealed class AvifEncoder : ImageEncoder
             // ③ 最终容器要多高：用户请求的 s.OutputBitDepth（avifenc --depth / NVENC outputBitDepth）
             // ⚠ ②与③必须同时成立才用 ARGB10 通路：只看③ 会给只吃 8-bit 输入的后端送 10-bit 像素；
             //   只看② 则把用户明确要的 8-bit 容器偷偷升成 10-bit（两个条件各看一半都会错）。
-            if (FormatHelper.IsHighPrecisionSource(f) && be.SupportsTrue10BitInput && s.OutputBitDepth >= 10)
+            // 2026-12-06：真 10-bit 输入后端（当前 NVENC）也有 10-bit 上限；请求 12/16 时
+            // 必须让给软件 16-bit 中转，不能先用硬件把 12 压成 10。
+            int true10Max = AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Nvenc);
+            bool canUseTrue10 = be.SupportsTrue10BitInput && s.OutputBitDepth <= true10Max;
+            if (FormatHelper.IsHighPrecisionSource(f) && canUseTrue10 && s.OutputBitDepth >= 10)
             {
                 // 浮点链（矩阵 → 色调映射 → gamma）后量化一次到 A2R10G10B10；tag/ICC 记账与容器声明同源
                 var px10 = FormatHelper.PrepareSdrArgb10Pixels(f, s);
@@ -468,8 +490,8 @@ public sealed class AvifEncoder : ImageEncoder
                 return;
             }
             // ═══ 软件后端（avifenc）只吃 8-bit BGRA 输入 ⇒ ≥10-bit 请求改走 16-bit PNG 中转，
-            //     把 Float16 源的精度真正送进编码器；容器位深仍由用户请求决定（GetDepthArg 钳 10/12）═══
-            if (FormatHelper.IsHighPrecisionSource(f) && !be.SupportsTrue10BitInput && s.OutputBitDepth >= 10)
+            //     把 Float16 源的精度真正送进编码器；容器位深由用户请求决定（16 走 12+4 扩展）═══
+            if (FormatHelper.IsHighPrecisionSource(f) && !canUseTrue10 && s.OutputBitDepth >= 10)
             {
                 // 中转按【实际容器位深】量化并左对齐到 16-bit 高位：avifenc 取高 N 位时原样拿回那 N 位，
                 // 不再发生"16-bit 量化 → 又被 --depth 截到 10-bit"的二次量化。
@@ -478,7 +500,11 @@ public sealed class AvifEncoder : ImageEncoder
                 // 组 B 的前提是 !be.SupportsTrue10BitInput，而 QSV 的 MFT 输入是 NV12 8-bit ⇒ 10/12-bit
                 // 请求既给不进硬件、这里也不会走硬件；旧实现一声不吭地用软件编完（4K 约 22s vs 硬件 0.12s），
                 // 用户只看到"变慢了"。补进通用降级通道，与 MFT 失败回退 libaom 那条同源。
-                if (s.AvifEncoderKind == AvifEncoderKind.Qsv)
+                if (s.AvifEncoderKind == AvifEncoderKind.Nvenc)
+                    EncoderFallbackNotifier.LastReason =
+                        $"NVENC 的 SDR 真 10-bit 输入上限为 {true10Max}-bit，本次请求 {s.OutputBitDepth}-bit"
+                        + " ⇒ 已改由 avifenc 16-bit PNG 中转（保留请求位深）";
+                else if (s.AvifEncoderKind == AvifEncoderKind.Qsv)
                     EncoderFallbackNotifier.LastReason =
                         $"QSV(MFT) 无法接收 {avifDepth}-bit 输入 ⇒ 本张改由 avifenc 软件编码"
                         + "（容器位深仍按请求，但硬件未被使用，速度明显变慢）";
@@ -503,6 +529,7 @@ public sealed class AvifEncoder : ImageEncoder
                         codec: AvifEncoderSelector.ResolveAvifencCodec(s.AvifEncoderKind),
                         bitDepth: avifDepth,
                         effort: s.Effort,
+                        recipe: s.Avif16BitRecipe,
                         iccProfile: icc);
                 }, ct);
                 return;
@@ -571,7 +598,15 @@ public sealed class AvifEncoder : ImageEncoder
             // 底图位深：按设置（HDR 协商后 ≥10，默认 10）；增益层恒 8-bit。
             // 2026-11-04 用户口径："AVIF 默认 10bit 底图、8bit 增益图"——AVIF 能承载高位深底图
             // （JPEG 不能，所以 JPEG 侧保持 8-bit 不动），10-bit 底图能明显减少 SDR 呈现的带状。
-            int baseDepth = Math.Clamp(s.OutputBitDepth, 8, 12);
+            // 增益图底图仍是单码流（tmap 容器不接 12+4 派生项）⇒ 上限 12；16 请求必须留痕，
+            // 不能静默按 12 编完却让界面以为交付了 16-bit。
+            int requestedBaseDepth = s.OutputBitDepth;
+            int baseDepth = Math.Clamp(requestedBaseDepth, 8, 12);
+            if (requestedBaseDepth > baseDepth)
+                CoreLog.Warn("GainMap-AVIF",
+                    $"增益图底图最高 {baseDepth}-bit（tmap 单码流），请求 {requestedBaseDepth}-bit "
+                    + "⇒ 已按 12-bit 编码；要 16-bit 请改用「传统 HDR（PQ）」档",
+                    LogCategory.Encoding);
             // 3. 增益比（与 JPEG 出口同一个 ComputeGainMap）
             float invSdrWhite = 1.0f / Math.Max(sdrWhiteScrgb, 1.0f);
             float maxLog2Gain = JpegGainMapEncoder.GainMapMaxLog2(headroom);
@@ -638,7 +673,8 @@ public sealed class AvifEncoder : ImageEncoder
                     NativeAvifEncoder.EncodeStdin16(baseBgra16, w, h, outBaseAvif, quality,
                         cicp: baseCicp, colorSpaceTag: widePixels ? "BT2020" : "sRGB",
                         chroma: s.ChromaSubsampling, codec: codec, bitDepth: baseDepth,
-                        iccProfile: embedIcc, effort: s.Effort, omitAlpha: true);
+                        iccProfile: embedIcc, effort: s.Effort, omitAlpha: true,
+                        recipe: s.Avif16BitRecipe);
                 }
                 else
                 {
@@ -815,9 +851,8 @@ public sealed class TiffEncoder : ImageEncoder
                 // "Adobe 原色 + PQ TRC"的 profile ⇒ HDR+Adobe 在 TIFF 上可以被忠实声明，
                 // 归一到 BT.2020 反而把用户要的色域裁窄了。ICC 不受 H.273 码点表限制。
                 var csTag = s.ColorSpaceTag ?? "sRGB";
-                // TIFF HDR 固定 16-bit 全精度
-                var pq16 = FormatHelper.HdrToPq16(f, csTag, 16);
-                var bgra16 = FormatHelper.Rgba16ToBgra16Bytes(pq16, f.Width, f.Height);
+                // TIFF HDR 固定 16-bit 全精度；2026-12-05：PQ + BGRA16 打包同一趟
+                var (bgra16, _) = FormatHelper.HdrToPq16BgraBytes(f, csTag, 16);
                 // ═══ 2026-08-09 修复: TIFF HDR 嵌 PQ ICC ═══
                 // TIFF 无 CICP 机制, 必须嵌 ICC。但标准 ICC 是 sRGB TRC, 与 PQ 像素矛盾。
                 // 用 PQ TRC ICC (GetHdrStandardIccProfile), 否则解码器按 sRGB gamma 解码 PQ 值。
@@ -2093,9 +2128,14 @@ public static class FormatHelper
     /// </summary>
     public static byte[] ToSdr(HdrFrameData f, EncodingSettings s)
     {
-        var linear = PrepareSdrLinearFloat(f, s);
-        return Processing.ToneMapper.FloatToSRgbBytes(
-            linear, f.Width, f.Height, s.ToneMappingParams, s.ColorSpaceTag);
+        var matrix = PrepareSdrColorSpace(s);
+        if (matrix is null)
+            return Processing.ToneMapper.FloatToSRgbBytes(
+                f.Pixels, f.Width, f.Height, s.ToneMappingParams, s.ColorSpaceTag);
+        // 2026-12-05：矩阵与 tone/gamma 合进同一趟，消掉 4K 下 126.6 MiB 的
+        // 中转 float[] 和一次全帧读写；矩阵表达式与 ConvertScrgbToTarget 逐字一致。
+        return Processing.ToneMapper.FloatToSRgbBytesWithMatrix(
+            f.Pixels, f.Width, f.Height, s.ToneMappingParams, s.ColorSpaceTag, matrix);
     }
 
     /// <summary>
@@ -2133,23 +2173,39 @@ public static class FormatHelper
     /// ⚠ GainMap 的 HDR 主路径【故意不调它】—— base layer 恒 sRGB 是 Ultra HDR 的格式约定。</remarks>
     internal static float[] PrepareSdrLinearFloat(HdrFrameData f, EncodingSettings s)
     {
+        var matrix = PrepareSdrColorSpace(s);
+        if (matrix is null)
+            return s.ColorSpaceTag == "sRGB"
+                ? f.Pixels
+                : ColorManagement.ColorSpaceConverter.ConvertScrgbToTarget(
+                    f.Pixels, f.Width, f.Height, null);
+        return ColorManagement.ColorSpaceConverter.ConvertScrgbToTarget(
+            f.Pixels, f.Width, f.Height, matrix);
+    }
+
+    /// <summary>
+    /// 只做 SDR 浮点链的色域判定与 tag/ICC 记账，不实际搬像素。
+    /// <para>返回 null 表示目标为 sRGB/System（单位阵，无需矩阵）；返回矩阵表示
+    /// 需要在 tone/gamma 之前把 scRGB 搬到目标色域。调用方可以据此选择
+    /// “两段式”（16/10-bit 出口）或“融合一趟”（8-bit 出口）。</para>
+    /// </summary>
+    private static float[,]? PrepareSdrColorSpace(EncodingSettings s)
+    {
         if (s.ColorSpaceTag is "BT2020" or "DisplayP3" or "DCI_P3" or "AdobeRGB")
         {
             var matrix = ColorManagement.ColorSpaceConverter.GetMatrix(s.ColorSpaceTag);
-            var converted = ColorManagement.ColorSpaceConverter.ConvertScrgbToTarget(
-                f.Pixels, f.Width, f.Height, matrix);
             // ICC 兜底：拿不到结构完整的 ICC 就换成目标色域的标准 profile（切片 3）
-            // ⚠ 这里判的是"能不能声明"，不是"声明得对不对色域"——后者由上面的 GetMatrix 负责。
+            // ⚠ 这里判的是“能不能声明”，不是“声明得对不对色域”——后者由上面的 GetMatrix 负责。
             if (!IsEmbeddableIcc(s.IccProfile))
             {
                 var std = ColorManagement.ColorProfileProvider.GetStandardIccProfile(s.ColorSpaceTag);
                 if (IsEmbeddableIcc(std)) s.IccProfile = std;
             }
-            return converted;
+            return matrix;
         }
         // sRGB/System：单位阵 ⇒ 无需拷贝，直接进色调映射
         s.ColorSpaceTag = "sRGB";
-        return f.Pixels;
+        return null;
     }
 
     /// <summary>
@@ -2286,7 +2342,9 @@ public static class FormatHelper
     /// 中转就可能按 16-bit 喂、容器却按 12-bit 声明。钳制口径必须只有一个事实源。</para>
     /// </summary>
     public static int AvifContainerDepth(int requestedBitDepth) =>
-        requestedBitDepth <= 8 ? 8 : (requestedBitDepth >= 12 ? 12 : 10);
+        requestedBitDepth <= 8 ? 8
+        : requestedBitDepth >= 16 ? 16
+        : (requestedBitDepth >= 12 ? 12 : 10);
 
     /// <summary>
     /// 容器/码流侧（AV1 恒为 YUV）该声明哪个 matrix 系数 —— <b>只看三原色，不看 SDR/HDR</b>。
@@ -2550,6 +2608,88 @@ public static class FormatHelper
         if (pixelCount >= 65536) System.Threading.Tasks.Parallel.For(0, pixelCount, Convert);
         else for (int i = 0; i < pixelCount; i++) Convert(i);
         return bgra16;
+    }
+
+    /// <summary>HDR scRGB → PQ 16-bit <b>BGRA16 大端字节</b>，一趟完成。
+    /// <para>这是 <see cref="HdrToPq16"/> + <see cref="Rgba16ToBgra16Bytes"/> 的融合版：
+    /// 4K 一张原先前一趟 63MB ushort[]、后一趟再读这 63MB 写 66MB byte[]，两趟都扫全帧。
+    /// 融合后只分配 66MB 输出，少一次全帧读 + 一次 63MB 分配，字节与两趟逐位一致。</para>
+    /// <para>返回的 <c>PeakNits</c> 与 <see cref="ComputePeakNits(ushort[])"/> 同一口径
+    ///（只看 RGB、按 16-bit 容器满值反解、clamp 203～10000），避免再为峰值扫一遍。</para></summary>
+    public static (byte[] Bgra16, float PeakNits) HdrToPq16BgraBytes(
+        HdrFrameData f, string? colorSpaceTag = null, int bitDepth = 16)
+    {
+        int pixelCount = f.Width * f.Height;
+        int maxValue = bitDepth switch { 10 => 1023, 12 => 4095, _ => 65535 };
+        int shift = bitDepth switch { 10 => 6, 12 => 4, _ => 0 };
+
+        var matrix = ColorManagement.ColorSpaceConverter.GetMatrix(colorSpaceTag ?? "sRGB");
+        float m00 = 0, m01 = 0, m02 = 0;
+        float m10 = 0, m11 = 0, m12 = 0;
+        float m20 = 0, m21 = 0, m22 = 0;
+        bool hasMatrix = false;
+        if (matrix is not null)
+        {
+            hasMatrix = true;
+            m00 = matrix[0, 0]; m01 = matrix[0, 1]; m02 = matrix[0, 2];
+            m10 = matrix[1, 0]; m11 = matrix[1, 1]; m12 = matrix[1, 2];
+            m20 = matrix[2, 0]; m21 = matrix[2, 1]; m22 = matrix[2, 2];
+        }
+
+        var src = f.Pixels;
+        var bgra16 = new byte[pixelCount * 8];
+        int maxCode = 0;
+
+        void Convert(int pi)
+        {
+            int i = pi * 4;
+            float r = src[i];
+            float g = src[i + 1];
+            float b = src[i + 2];
+            float a = src[i + 3];
+
+            if (hasMatrix)
+            {
+                float rr = r * m00 + g * m01 + b * m02;
+                float gg = r * m10 + g * m11 + b * m12;
+                float bb = r * m20 + g * m21 + b * m22;
+                r = rr; g = gg; b = bb;
+            }
+
+            float pqR = Processing.PqTransfer.Encode(r, maxValue);
+            float pqG = Processing.PqTransfer.Encode(g, maxValue);
+            float pqB = Processing.PqTransfer.Encode(b, maxValue);
+            a = Math.Clamp(a, 0f, 1f);
+
+            int qiR = (int)Math.Round(pqR * maxValue);
+            int qiG = (int)Math.Round(pqG * maxValue);
+            int qiB = (int)Math.Round(pqB * maxValue);
+            int qiA = (int)Math.Round(a * maxValue);
+
+            int vr = Math.Clamp(qiR << shift, 0, 65535);
+            int vg = Math.Clamp(qiG << shift, 0, 65535);
+            int vb = Math.Clamp(qiB << shift, 0, 65535);
+            int va = Math.Clamp(qiA << shift, 0, 65535);
+
+            int di = pi * 8;
+            WriteU16BE(bgra16, di, (ushort)vb);     // B
+            WriteU16BE(bgra16, di + 2, (ushort)vg); // G
+            WriteU16BE(bgra16, di + 4, (ushort)vr); // R
+            WriteU16BE(bgra16, di + 6, (ushort)va); // A
+
+            int localMax = Math.Max(vr, Math.Max(vg, vb));
+            int current;
+            while (localMax > (current = System.Threading.Volatile.Read(ref maxCode)))
+            {
+                if (System.Threading.Interlocked.CompareExchange(ref maxCode, localMax, current) == current)
+                    break;
+            }
+        }
+
+        if (pixelCount >= 65536) System.Threading.Tasks.Parallel.For(0, pixelCount, Convert);
+        else for (int i = 0; i < pixelCount; i++) Convert(i);
+
+        return (bgra16, PeakNitsFromMaxCode(maxCode, 65535));
     }
 
     private static void WriteU16BE(byte[] buf, int off, ushort val)

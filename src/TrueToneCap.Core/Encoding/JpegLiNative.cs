@@ -359,7 +359,8 @@ public static class JpegLiNative
     private static byte[] ConvertBgraToRgb(byte[] bgra, int w, int h)
     {
         var rgb = new byte[w * h * 3];
-        for (int y = 0; y < h; y++)
+
+        void ConvertRow(int y)
         {
             int src = y * w * 4;
             int dst = y * w * 3;
@@ -371,6 +372,11 @@ public static class JpegLiNative
                 src += 4;
             }
         }
+
+        // 4K 一行 3840 像素，单线程约 12ms；按行并行后每行写自己的 dst 区间，
+        // 互不重叠，输出与单线程逐字节一致。小图不启线程池，避免调度开销。
+        if (w * h >= 65536) System.Threading.Tasks.Parallel.For(0, h, ConvertRow);
+        else for (int y = 0; y < h; y++) ConvertRow(y);
         return rgb;
     }
 

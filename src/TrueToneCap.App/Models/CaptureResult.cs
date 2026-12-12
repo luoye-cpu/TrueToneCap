@@ -24,8 +24,44 @@ public sealed class CaptureResult : IDisposable
     /// 当此字段不为 null 时，编码器应优先使用纹理而非 CPU 像素数组，
     /// 避免 GPU→CPU→GPU 往返。
     /// 为 null = 调用方没要这张快照（选区预览，WgcCaptureConfig.WantGpuTexture=false）
-    /// 或这一拍取不到；两种情况都属正常，不是错误信号。</summary>
-    public ID3D11Texture2D? GpuTexture { get; init; }
+    /// 或这一拍取不到；两种情况都属正常，不是错误信号。
+    /// <para>2026-12-06：静默拍改为惰性快照 —— 只有下游真的要不搬色才取；首次读取才触发
+    /// <see cref="SetLazyGpuTexture"/> 登记的回读，之后缓存同一块。</para></summary>
+    public ID3D11Texture2D? GpuTexture
+    {
+        get
+        {
+            lock (_gpuTextureLock)
+            {
+                if (_gpuTexture is null && _gpuTextureFactory is not null)
+                {
+                    var factory = _gpuTextureFactory;
+                    _gpuTextureFactory = null;
+                    try { _gpuTexture = factory(); } catch { _gpuTexture = null; }
+                }
+                return _gpuTexture;
+            }
+        }
+        init => _gpuTexture = value;
+    }
+
+    private readonly object _gpuTextureLock = new();
+    private ID3D11Texture2D? _gpuTexture;
+    private Func<ID3D11Texture2D?>? _gpuTextureFactory;
+
+    /// <summary>这份 SDR 像素对应的帧时间戳（WGC 会话的 _cpuSdrTick）。
+    /// 惰性 GPU 快照必须校验它：捕获返回后再取“最新纹理”可能已经是下一帧，
+    /// 不校验会把新画面配旧像素编码，属于静默错图。</summary>
+    internal long SdrFrameTick { get; init; }
+
+    /// <summary>登记惰性 GPU 快照；只有 <see cref="GpuTexture"/> 首次读取时才回读。</summary>
+    internal void SetLazyGpuTexture(Func<ID3D11Texture2D?> factory)
+    {
+        lock (_gpuTextureLock)
+        {
+            if (_gpuTexture is null) _gpuTextureFactory = factory;
+        }
+    }
 
     /// <summary>是否有 HDR 浮点数据。</summary>
     public bool IsHdr => HdrPixels is not null;
@@ -106,7 +142,13 @@ public sealed class CaptureResult : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        try { (GpuTexture as IDisposable)?.Dispose(); } catch { }
+        // 绝不能在 Dispose 里读 GpuTexture 属性：那会把未消费的惰性快照真的回读出来。
+        lock (_gpuTextureLock)
+        {
+            _gpuTextureFactory = null;
+            try { (_gpuTexture as IDisposable)?.Dispose(); } catch { }
+            _gpuTexture = null;
+        }
         // 没被认领的共享槽在这里交还（被认领时 _sharedRelease 已被置空）
         var rel = _sharedRelease; _sharedRelease = null;
         try { rel?.Invoke(); } catch { }

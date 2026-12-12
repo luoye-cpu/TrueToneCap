@@ -5,6 +5,7 @@
 // 运行: dotnet run --project src/TrueToneCap.Test -- --unit-tests
 
 using System.Text.RegularExpressions;
+using System.Text.Json;
 using TrueToneCap.Core;
 using TrueToneCap.Core.Processing;
 using TrueToneCap.Core.ColorManagement;
@@ -193,6 +194,7 @@ public static class CorePipelineTests
         Test_AvifCaps_ChromaExposureMatrix();
         Test_AvifCaps_SupportsHdrPath();
         Test_AvifSdr_DepthArg();
+        Test_Avif16BitRecipe_Wiring();
 
         // 防"静默改参数"的调用顺序 / 按格式钳制契约（审查 P1-1 / P2-7）
         Test_Pipeline_AutoResolvedBeforeNegotiation();
@@ -262,6 +264,7 @@ public static class CorePipelineTests
         Test_LlmBatchAndRateLimitWiring();
         Test_LlmBatchFailureClassification();
         Test_LlmModelPolicyFor2026Presets();   // 2026-11-16：旧模型名迁移 + Claude/GPT 新模型的 temperature 兼容
+        Test_LlmApiProtocolsAndModelDiscovery(); // 2026-12-11：API 类型、端点归一、模型发现与三套响应解析
         Test_TranslationCombinationMatrix();
         Test_TranslationModeOrder();
         Test_TranslationFallbackAgainstFakeLlm();
@@ -288,6 +291,7 @@ public static class CorePipelineTests
         Test_PerfWiring_StartupBreakdown();                            // 2026-10-30：启动拆成 反序列化+回显+构造尾巴 三格
         Test_PerfWiring_SdrLegInstrumentation();                       // 2026-10-30：SDR 腿三条路各一行 + 窗口汇总（只读数不改行为）
         Test_PerfWiring_SdrSharedSlot();                               // 2026-10-30：SDR 也走共享槽（阶段 3 / #31+#32 收口）
+        Test_PerfWiring_LazyGpuSnapshot();                             // 2026-12-06：AVIF SDR 的 GPU 快照改成按需回读（HDR/搬色零拷贝）
         Test_PerfWiring_SharedPreviewDevice();                         // 2026-10-30：预览窗复用进程级 D3D11 设备（阶段 4）
         Test_PerfWiring_AvifNvencEffort10Bit();                        // 2026-10-30：AVIF 压缩强度接到真 10-bit NVENC（候选 A）
         Test_PerfWiring_OcrBatchAndSpan();                             // 2026-10-30：OCR rec 合批 + Span 读取（候选 E）
@@ -3448,6 +3452,14 @@ public static class CorePipelineTests
             System.Text.RegularExpressions.Regex.IsMatch(code,
                 @"private void OnFfmpegPathLostFocus[\s\S]{0,400}?SaveQuiet\(\);"));
 
+        // 部分处理器按职责拆在 MainWindow.OcrSettings.cs / MainWindow.Settings.cs；
+        // 事件存在性判据必须看完整 partial code-behind，而不是只看主文件。
+        var ocrSettings = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "MainWindow.OcrSettings.cs"));
+        var settingsPartial = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "MainWindow.Settings.cs"));
+        string handlerCode = code
+            + (ocrSettings is null ? "" : "\n" + File.ReadAllText(ocrSettings))
+            + (settingsPartial is null ? "" : "\n" + File.ReadAllText(settingsPartial));
+
         // ── ② 遍历层：XAML 里所有带设置类事件的命名控件，处理器必须有定义 ──
         //（防"接了事件但方法不存在"——那会编译失败，但 source 判据要在编译前就指出是谁。）
         var missing = new List<string>();
@@ -3457,7 +3469,7 @@ public static class CorePipelineTests
             var handler = m.Groups["h"].Value;
             // 属性值为 True/False/Auto 等（IsChecked="True" 一类）不是事件处理器名，跳过
             if (handler is "True" or "False" or "Auto") continue;
-            if (!code.Contains($"void {handler}(") && !code.Contains($" {handler}(object"))
+            if (!handlerCode.Contains($"void {handler}(") && !handlerCode.Contains($" {handler}(object"))
                 missing.Add($"{m.Groups["n"].Value} → {handler}");
         }
         Assert("XAML 里所有 Checked/Unchecked/LostFocus 的处理器都有 code-behind 定义",
@@ -4763,7 +4775,8 @@ public static class CorePipelineTests
         int tcsDone = mw.IndexOf("var (action, rx, ry, rw, rh) = await tcs.Task;", StringComparison.Ordinal);
         // 主路调用已包进 Task.Run（2026-11-11 审计 #2）；2828 行还有一个"共享纹理打不开"的
         // 兜底 lambda 同名同参 —— 必须带上赋值与 Task.Run 前缀，否则 IndexOf 会先撞上兜底。
-        int regionRead = mw.IndexOf("hdrRegion = await Task.Run(() => wgc.ReadSharedRegion(pendingSharedMonitor, true, sharedHandle,", StringComparison.Ordinal);
+        // 2026-12-05 O8：回读与保存编码启动合并到同一个工作线程，匹配新的局部变量形态。
+        int regionRead = mw.IndexOf("var region = wgc.ReadSharedRegion(pendingSharedMonitor, true, sharedHandle,", StringComparison.Ordinal);
         int saveCase = mw.IndexOf("case MainToolbarAction.Save:", StringComparison.Ordinal);
         Assert($"⑥ 选区回读排在用户动作之后、保存分支之前（tcs={tcsDone} read={regionRead} save={saveCase}）",
             tcsDone >= 0 && regionRead > tcsDone && saveCase > regionRead,
@@ -5268,7 +5281,7 @@ public static class CorePipelineTests
             var pairBlock = src.Substring(paired, Math.Min(gpu - paired, 1200));
             Assert("③ 配对块：交还 SDR 槽 + 整帧回读 + 取不到就抛（不回退成静默黑屏）",
                 pairBlock.Contains("sdrSession.ReleaseSharedFrame();", StringComparison.Ordinal)
-                && pairBlock.Contains("sdrPixels = sdrSession.GetLatestSdr(_reuseSdr);", StringComparison.Ordinal)
+                && pairBlock.Contains("sdrPixels = sdrSession.GetLatestSdr(_reuseSdr, out sdrFrameTick);", StringComparison.Ordinal)
                 && pairBlock.Contains("throw new TimeoutException(", StringComparison.Ordinal));
         }
 
@@ -5356,6 +5369,56 @@ public static class CorePipelineTests
             "少这一笔 ⇒ 用户每取消一次，SDR 槽就冻到进程结束；不在 finally 尾段 ⇒ 有出口绕过去了");
         Assert("⑥ 交还只写一处（不许在别处再交还同一块）",
             CountOf(mw, "_wgcService?.ReleaseSharedFrame(pendingSdrSharedMonitor, false)") == 1);
+    }
+
+    /// <summary>
+    /// 静默拍 GPU 快照惰性化（2026-12-06）：AVIF SDR 的 NVENC 直通是唯一消费者，
+    /// 但 HDR 已成帧会走 CPU 色调映射、需要搬色时管线也会弃用纹理。原先 WGC 在捕获内
+    /// 无条件 CopyResource（4K 约 33MB 显存 + 一次整屏拷贝），这两条路都白付。
+    /// <para>① <b>登记而非立即取</b>：WgcCaptureService 在 <c>LazyGpuTexture</c> 下只登记 lambda；
+    ///   ② <b>首次读才回读</b>：CaptureResult.GpuTexture getter 触发且只触发一次；
+    ///   ③ <b>Dispose 不许触发</b>：否则未消费的快照会在释放时又回读一遍；
+    ///   ④ <b>搬色不读</b>：MainWindow 在 <c>decision.NeedsMapping</c> 时传 null，不碰属性；
+    ///   ⑤ <b>开关接线</b>：静默拍 WantGpuTexture=false + LazyGpuTexture=AVIF SDR 才开；
+    ///   ⑥ <b>同帧校验</b>：惰性纹理必须带捕获时的 SDR 帧时间戳，画面推进就放弃 GPU（否则新图配旧像素）。</para>
+    /// </summary>
+    static void Test_PerfWiring_LazyGpuSnapshot()
+    {
+        var svcPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Services", "WgcCaptureService.cs"));
+        var mwPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "MainWindow.xaml.cs"));
+        var resPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Models", "CaptureResult.cs"));
+        Assert("找到 WgcCaptureService.cs / MainWindow.xaml.cs / CaptureResult.cs（缺一=本条失明）",
+            svcPath is not null && mwPath is not null && resPath is not null);
+        if (svcPath is null || mwPath is null || resPath is null) return;
+        string src = StripLineComments(ReadSourceNormalized(svcPath));
+        string mw = StripLineComments(ReadSourceNormalized(mwPath));
+        string res = StripLineComments(ReadSourceNormalized(resPath));
+
+        Assert("① WGC 有 LazyGpuTexture 开关，并登记 SetLazyGpuTexture(lambda)",
+            src.Contains("public bool LazyGpuTexture { get; init; }", StringComparison.Ordinal)
+            && src.Contains("result.SetLazyGpuTexture(() =>", StringComparison.Ordinal));
+        Assert("② GpuTexture getter 首次读才调用 factory，且取完即置空（只回读一次）",
+            res.Contains("if (_gpuTexture is null && _gpuTextureFactory is not null)", StringComparison.Ordinal)
+            && res.Contains("_gpuTextureFactory = null;", StringComparison.Ordinal)
+            && res.Contains("_gpuTexture = factory();", StringComparison.Ordinal));
+        Assert("③ Dispose 只释放已取到的纹理，不读 GpuTexture 属性（不触发未消费回读）",
+            res.Contains("try { (_gpuTexture as IDisposable)?.Dispose(); }", StringComparison.Ordinal)
+            && !res.Contains("(GpuTexture as IDisposable)?.Dispose()", StringComparison.Ordinal));
+        Assert("④ 静默拍需要搬色时传 null，不读惰性属性",
+            mw.Contains("var gpuTexture = decision.NeedsMapping ? null : captureResult.GpuTexture;", StringComparison.Ordinal));
+        Assert("⑤ 静默拍 WantGpuTexture=false，且只有 AVIF SDR 才登记惰性快照",
+            mw.Contains("bool wantGpuTexture = false;", StringComparison.Ordinal)
+            && mw.Contains("LazyGpuTexture = mayNeedGpuTexture", StringComparison.Ordinal)
+            && mw.Contains("bool mayNeedGpuTexture = format == OutputFormat.AVIF && !hdrOutput;", StringComparison.Ordinal));
+        Assert("⑥ 惰性纹理绑定捕获帧：结果带 SdrFrameTick，纹理与时间戳同锁提交，帧推进即放弃 GPU",
+            res.Contains("internal long SdrFrameTick", StringComparison.Ordinal)
+            && src.Contains("SdrFrameTick = sdrFrameTick", StringComparison.Ordinal)
+            && src.Contains("public ID3D11Texture2D? GetLatestTexture(long? expectedFrameTick)", StringComparison.Ordinal)
+            && src.Contains("_latestTexTick = frameTick;", StringComparison.Ordinal)
+            && src.Contains("_latestTexTick != expected", StringComparison.Ordinal)
+            && src.Contains("config.LazyGpuTexture && gpuTexture is null && sdrFrameTick > 0", StringComparison.Ordinal)
+            && src.Contains("if (expectedTick <= 0) return null;", StringComparison.Ordinal)
+            && src.Contains("GetLatestTexture(expectedTick)", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -5488,6 +5551,11 @@ public static class CorePipelineTests
 
         Assert("① 接口的 EncodeArgb10Async 带 effort 形参（不带 ⇒ 后端拿不到用户档位）",
             iface.Contains("EncodeArgb10Async(byte[] argb10, int w, int h, int crf, string path, CancellationToken ct, string chroma = \"420\", int displayBitDepth = 10, string? colorSpaceTag = null, byte[]? iccProfile = null, CompressionEffort effort = CompressionEffort.Balanced)", StringComparison.Ordinal));
+
+        Assert("⑤ 高精度请求不交给上限 10-bit 的硬件：HDR 有 10-bit/420 闸，SDR 有 canUseTrue10 闸",
+            fmt.Contains("s.OutputBitDepth <= AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Nvenc)", StringComparison.Ordinal)
+            && fmt.Contains("bool canUseTrue10 = be.SupportsTrue10BitInput && s.OutputBitDepth <= true10Max", StringComparison.Ordinal)
+            && fmt.Contains("if (FormatHelper.IsHighPrecisionSource(f) && !canUseTrue10 && s.OutputBitDepth >= 10)", StringComparison.Ordinal));
 
         Assert("② 真 10-bit SDR 调用点把 s.Effort 传下去",
             CountOf(fmt, "s.IccProfile, s.Effort);") >= 1);
@@ -5653,10 +5721,11 @@ public static class CorePipelineTests
         // ── 接线锁：PQ 的算术只该有一份，产物路径必须走表 ──
         var fmt = StripLineComments(ReadSourceNormalized(fmtPath));
         var tm = StripLineComments(ReadSourceNormalized(tmPath));
-        Assert("⑥ HdrToPq16 与 HdrToArgb10Pq 各三处改走 PqTransfer.Encode（按位深自选）",
-            CountOf(fmt, "Processing.PqTransfer.Encode(r, maxValue)") == 1
-            && CountOf(fmt, "Processing.PqTransfer.Encode(g, maxValue)") == 1
-            && CountOf(fmt, "Processing.PqTransfer.Encode(b, maxValue)") == 1
+        Assert("⑥ HdrToPq16 与融合版 HdrToPq16BgraBytes 都必须逐通道走 PqTransfer.Encode（按位深自选）",
+            CountOf(fmt, "Processing.PqTransfer.Encode(r, maxValue)") == 2
+            && CountOf(fmt, "Processing.PqTransfer.Encode(g, maxValue)") == 2
+            && CountOf(fmt, "Processing.PqTransfer.Encode(b, maxValue)") == 2
+            && CountOf(fmt, "PqTransfer.Encode(") == 6
             && CountOf(tm, "PqTransfer.Encode(r, 1023)") == 1
             && CountOf(tm, "PqTransfer.Encode(g, 1023)") == 1
             && CountOf(tm, "PqTransfer.Encode(b, 1023)") == 1,
@@ -6810,9 +6879,11 @@ public static class CorePipelineTests
         Assert("LLM 文本路使用独立客户端/独立时限",
             code.Contains("s_llmHttp") && code.Contains("LlmTextRequestTimeout"),
             "继续用 15s 共享客户端 ⇒ 模型稍慢就静默降级到免费端点");
-        Assert("LLM 文本/视觉：空白 API Key 不写成 Bearer 头（与 IsNullOrWhiteSpace 同口径）",
-            Regex.Matches(code, @"if \(!string\.IsNullOrWhiteSpace\(_config\.ApiKey\)\)").Count >= 2,
-            "空白 Key 会发出 `Bearer    ` ⇒ 端点 401，用户却以为密钥正确");
+        var protocol = FindRepoFile(Path.Combine("src", "TrueToneCap.Core", "Services", "LlmApiProtocol.cs"));
+        string authCode = protocol is null ? code : code + "\n" + File.ReadAllText(protocol);
+        Assert("LLM 文本/视觉：空白 API Key 不写成认证头（与 IsNullOrWhiteSpace 同口径）",
+            Regex.IsMatch(authCode, @"if \(string\.IsNullOrWhiteSpace\(apiKey\)\)\s*return;"),
+            "空白 Key 会发出 `Bearer    ` / `x-api-key: ` ⇒ 端点 401，用户却以为密钥正确");
         Assert("有道 HTTP 响应对象必须用 using 释放",
             Regex.IsMatch(code, @"using\s+var\s+response\s*=\s*await\s+_http\.SendAsync"),
             "缺 using ⇒ 每次有道请求泄漏一个 HttpResponseMessage");
@@ -7309,6 +7380,140 @@ public static class CorePipelineTests
             LlmJsonContext.Default.LlmChatRequest);
         Assert("需要温度时仍写出 temperature",
             withTemp.Contains("\"temperature\":0.1", StringComparison.Ordinal), withTemp);
+    }
+
+    /// <summary>
+    /// 2026-12-11：LLM 接入不再只有 OpenAI chat/completions。这里钉四件事：
+    /// ① 老配置/未知类型回落；② 四类端点与 /models 地址；③ 请求体与认证头；④ 四类响应取文。
+    /// </summary>
+    static void Test_LlmApiProtocolsAndModelDiscovery()
+    {
+        Assert("空 API 类型回落 OpenAI Chat",
+            LlmApiProtocol.Normalize("", "http://127.0.0.1:7777/v1") == LlmApiProtocol.OpenAiChatTag);
+        Assert("Anthropic 端点自动识别原生协议",
+            LlmApiProtocol.Normalize("", "https://api.anthropic.com/v1/") == LlmApiProtocol.AnthropicTag);
+        Assert("Gemini 的 OpenAI 兼容层仍识别为 OpenAI Chat",
+            LlmApiProtocol.Normalize("", "https://generativelanguage.googleapis.com/v1beta/openai") ==
+            LlmApiProtocol.OpenAiChatTag);
+        Assert("Gemini 原生端点自动识别",
+            LlmApiProtocol.Normalize("", "https://generativelanguage.googleapis.com/v1beta") ==
+            LlmApiProtocol.GeminiTag);
+        Assert("Responses 别名收口",
+            LlmApiProtocol.Normalize("responses") == LlmApiProtocol.OpenAiResponsesTag);
+
+        Assert("Responses 地址从 /v1 补 /responses",
+            LlmApiProtocol.RequestUrl("http://127.0.0.1:7777/v1", LlmApiProtocol.OpenAiResponsesTag, "m") ==
+            "http://127.0.0.1:7777/v1/responses");
+        Assert("OpenAI 官方根地址自动补 /v1",
+            LlmApiProtocol.RequestUrl("https://api.openai.com", LlmApiProtocol.OpenAiChatTag, "m") ==
+            "https://api.openai.com/v1/chat/completions");
+        Assert("从 Responses 完整地址切回 Chat 会换路径而不是叠加",
+            LlmApiProtocol.RequestUrl("https://api.openai.com/v1/responses", LlmApiProtocol.OpenAiChatTag, "m") ==
+            "https://api.openai.com/v1/chat/completions");
+        Assert("Gemini 完整 generateContent 地址换模型时重建路径",
+            LlmApiProtocol.RequestUrl(
+                "https://generativelanguage.googleapis.com/v1beta/models/old:generateContent",
+                LlmApiProtocol.GeminiTag, "new") ==
+            "https://generativelanguage.googleapis.com/v1beta/models/new:generateContent");
+        Assert("Anthropic 地址补 /v1/messages",
+            LlmApiProtocol.RequestUrl("https://api.anthropic.com", LlmApiProtocol.AnthropicTag, "claude") ==
+            "https://api.anthropic.com/v1/messages");
+        Assert("Gemini 地址带模型名与 generateContent",
+            LlmApiProtocol.RequestUrl("https://generativelanguage.googleapis.com", LlmApiProtocol.GeminiTag,
+                "gemini-3.8-flash") ==
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent");
+        Assert("完整 chat/completions 地址可反推 /models",
+            LlmApiProtocol.ModelsUrl("http://127.0.0.1:7777/v1/chat/completions",
+                LlmApiProtocol.OpenAiChatTag) == "http://127.0.0.1:7777/v1/models");
+        Assert("Anthropic /models 不重复 v1",
+            LlmApiProtocol.ModelsUrl("https://api.anthropic.com/v1", LlmApiProtocol.AnthropicTag) ==
+            "https://api.anthropic.com/v1/models");
+        Assert("Gemini /models 地址",
+            LlmApiProtocol.ModelsUrl("https://generativelanguage.googleapis.com/v1beta",
+                LlmApiProtocol.GeminiTag) ==
+            "https://generativelanguage.googleapis.com/v1beta/models");
+
+        var messages = new[]
+        {
+            new LlmChatMessage("system", "只输出译文"),
+            new LlmChatMessage("user", "hello"),
+        };
+        var body = new LlmChatRequest("m", messages, 0.2, 321);
+
+        using (var req = LlmApiProtocol.CreateTextRequest(
+            new LlmConfig { ApiEndpoint = "http://127.0.0.1:7777/v1", ApiType = LlmApiProtocol.OpenAiResponsesTag, ApiKey = "k" }, body))
+        {
+            string payload = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(payload);
+            var root = doc.RootElement;
+            Assert("Responses 请求使用 instructions + input",
+                root.GetProperty("instructions").GetString() == "只输出译文"
+                && root.GetProperty("input").GetString() == "hello"
+                && root.GetProperty("max_output_tokens").GetInt32() == 321, payload);
+            Assert("Responses 仍用 Bearer 认证",
+                req.Headers.TryGetValues("Authorization", out var auth) && auth.Single() == "Bearer k");
+        }
+
+        using (var req = LlmApiProtocol.CreateTextRequest(
+            new LlmConfig { ApiEndpoint = "https://api.anthropic.com", ApiType = LlmApiProtocol.AnthropicTag, ApiKey = "ak" }, body))
+        {
+            string payload = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(payload);
+            var root = doc.RootElement;
+            Assert("Anthropic 请求使用 system + messages + max_tokens",
+                root.GetProperty("system").GetString() == "只输出译文"
+                && root.GetProperty("messages")[0].GetProperty("content").GetString() == "hello"
+                && root.GetProperty("max_tokens").GetInt32() == 321, payload);
+            Assert("Anthropic 使用 x-api-key + anthropic-version",
+                req.Headers.TryGetValues("x-api-key", out var key) && key.Single() == "ak"
+                && req.Headers.TryGetValues("anthropic-version", out var ver) && ver.Single() == "2023-06-01");
+        }
+
+        using (var req = LlmApiProtocol.CreateTextRequest(
+            new LlmConfig { ApiEndpoint = "https://generativelanguage.googleapis.com", ApiType = LlmApiProtocol.GeminiTag, ApiKey = "gk" }, body))
+        {
+            string payload = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(payload);
+            var root = doc.RootElement;
+            Assert("Gemini 请求使用 systemInstruction + contents",
+                root.GetProperty("systemInstruction").GetProperty("parts")[0].GetProperty("text").GetString() == "只输出译文"
+                && root.GetProperty("contents")[0].GetProperty("parts")[0].GetProperty("text").GetString() == "hello",
+                payload);
+            Assert("Gemini 使用 x-goog-api-key",
+                req.Headers.TryGetValues("x-goog-api-key", out var key) && key.Single() == "gk");
+        }
+
+        using (var req = LlmApiProtocol.CreateVisionRequest(
+            new LlmConfig { ApiEndpoint = "https://api.anthropic.com", ApiType = LlmApiProtocol.AnthropicTag, ApiKey = "ak" },
+            "claude", "逐行输出", "data:image/png;base64,AAAA", null, 128))
+        {
+            string payload = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            Assert("Anthropic 视觉请求带 base64 图片块",
+                payload.Contains("\"type\":\"image\"", StringComparison.Ordinal)
+                && payload.Contains("\"media_type\":\"image/png\"", StringComparison.Ordinal), payload);
+        }
+
+        Assert("OpenAI 响应仍取 choices[0].message.content",
+            LlmApiProtocol.ExtractText(LlmApiProtocol.OpenAiChatTag,
+                """{"choices":[{"message":{"content":"译文"}}]}""") == "译文");
+        Assert("Responses 响应取 output_text",
+            LlmApiProtocol.ExtractText(LlmApiProtocol.OpenAiResponsesTag,
+                """{"output":[{"content":[{"type":"output_text","text":"译"}]}]}""") == "译");
+        Assert("Anthropic 响应拼接 text 块",
+            LlmApiProtocol.ExtractText(LlmApiProtocol.AnthropicTag,
+                """{"content":[{"type":"text","text":"甲"},{"type":"text","text":"乙"}]}""") == "甲乙");
+        Assert("Gemini 响应取 candidates[0].content.parts[].text",
+            LlmApiProtocol.ExtractText(LlmApiProtocol.GeminiTag,
+                """{"candidates":[{"content":{"parts":[{"text":"丙"},{"text":"丁"}]}}]}""") == "丙丁");
+
+        var openAiModels = LlmApiProtocol.ParseModels(LlmApiType.OpenAiChat,
+            """{"data":[{"id":"b"},{"id":"a"}]}""");
+        Assert("OpenAI 模型列表去重排序",
+            openAiModels.SequenceEqual(["a", "b"]), string.Join(",", openAiModels));
+        var geminiModels = LlmApiProtocol.ParseModels(LlmApiType.Gemini,
+            """{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}""");
+        Assert("Gemini 模型列表去掉 models/ 并过滤非生成模型",
+            geminiModels.SequenceEqual(["gemini-3.8-flash"]), string.Join(",", geminiModels));
     }
 
     /// <summary>
@@ -8149,6 +8354,7 @@ public static class CorePipelineTests
         CheckWhitelistEqualsTags(xaml, srv, "GainMapModeCbo", "s.GainMapMode", expectTags: 2);
         // GainMapMetadataCbo 交叉行已删（2026-11-03 二次收口：元数据不做用户抉择，下拉退役）
         CheckWhitelistEqualsTags(xaml, srv, "AvifHdrModeCbo", "s.AvifHdrMode", expectTags: 2);
+        CheckWhitelistEqualsTags(xaml, srv, "Avif16BitRecipeCbo", "s.Avif16BitRecipe", expectTags: 2);
         CheckWhitelistEqualsTags(xaml, srv, "ArchiveModeCbo", "s.ArchiveMode", expectTags: 3);
         CheckWhitelistEqualsTags(xaml, srv, "ToastPositionCbo", "s.ToastPosition", expectTags: 5);
 
@@ -10570,8 +10776,8 @@ public static class CorePipelineTests
             AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.Qsv, 12, hdr: false) == 8);
         Assert("位深: SDR SVT 12-bit → 10（能力表上限 10）",
             AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.SvtAv1, 12, hdr: false) == 10);
-        Assert("位深: SDR avifenc 16-bit → 12（不传 --codec，默认解析到 aom，实测 12-bit）",
-            AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.Avifenc, 16, hdr: false) == 12);
+        Assert("位深: SDR avifenc 16-bit → 16（12+4 Sample Transform）",
+            AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.Avifenc, 16, hdr: false) == 16);
         Assert("位深: SDR libaom 12-bit → 12（软件支持 12-bit）",
             AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.LibAom, 12, hdr: false) == 12);
         Assert("位深: SDR libaom 10-bit 原样保留（默认位深，不再被静默钳成 8）",
@@ -10596,25 +10802,25 @@ public static class CorePipelineTests
             AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.LibAom, 12, hdr: true) == 12);
         Assert("位深: HDR libaom 10-bit → 10（不被抬高）",
             AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.LibAom, 10, hdr: true) == 10);
-        Assert("位深: HDR libaom 16-bit → 12（超过编码器能力仍要钳）",
-            AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.LibAom, 16, hdr: true) == 12);
+        Assert("位深: HDR libaom 16-bit → 16（12+4 Sample Transform）",
+            AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.LibAom, 16, hdr: true) == 16);
         Assert("位深: HDR 上限表 = max(10, 该编码器 SDR 上限)",
-            AvifEncoderCapabilities.HdrBitDepthFor(AvifEncoderKind.LibAom) == 12
+            AvifEncoderCapabilities.HdrBitDepthFor(AvifEncoderKind.LibAom) == 16
             && AvifEncoderCapabilities.HdrBitDepthFor(AvifEncoderKind.Nvenc) == 10
             && AvifEncoderCapabilities.HdrBitDepthFor(AvifEncoderKind.SvtAv1) == 10
             && AvifEncoderCapabilities.HdrBitDepthFor(AvifEncoderKind.Qsv) == 10);
 
         // 常量与协商结果自洽（防止常量与实现各写各的数字）
-        Assert("位深: SDR 全局上限 = 12（avifenc --depth 只接受 8/10/12）",
-            AvifEncoderCapabilities.SdrMaxBitDepth == 12);
+        Assert("位深: SDR 全局上限 = 16（软件 12+4 扩展；硬件仍由能力表钳制）",
+            AvifEncoderCapabilities.SdrMaxBitDepth == 16);
         Assert("位深: HDR 常量 = 10", AvifEncoderCapabilities.HdrBitDepth == 10);
         Assert("位深: SdrBitDepthFor 硬件按能力表（NVENC 实测 10，QSV 未验证仍 8）",
             AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Nvenc) == 10
             && AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Qsv) == 8);
-        Assert("位深: SdrBitDepthFor 软件按能力表（SVT 实测上限 10；avifenc 默认走 aom 故 12）",
+        Assert("位深: SdrBitDepthFor 软件按能力表（SVT 实测上限 10；avifenc/libaom 16）",
             AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.SvtAv1) == 10
-            && AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Avifenc) == 12
-            && AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.LibAom) == 12);
+            && AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.Avifenc) == 16
+            && AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.LibAom) == 16);
         Assert("位深: SDR 协商结果 == SdrBitDepthFor",
             AvifEncoderCapabilities.NegotiateBitDepth(AvifEncoderKind.LibAom, 16, hdr: false)
             == AvifEncoderCapabilities.SdrBitDepthFor(AvifEncoderKind.LibAom));
@@ -10691,13 +10897,11 @@ public static class CorePipelineTests
     }
 
     /// <summary>
-    /// Auto 挑选：**严格按 NVENC → QSV → SVT-AV1 → libaom → avifenc 取第一个【可用】的**，
-    /// 不按色度/位深需求过滤（2026-09-17 产品决策，实现见 <c>PickAuto</c>）。
-    /// <para>这取代了早先"必须满足色度/位深需求"的版本：那一版在默认色度 444 时
-    /// 会把硬件全部跳过、恒落到 libaom 软件编码（4K AVIF 约 22s vs 硬件约 0.7s），
-    /// 使"Auto 硬件优先"形同虚设。能力不足改由 <c>NegotiateChroma</c> /
-    /// <c>NegotiateBitDepth</c> 降级并<b>明确提示</b> —— 即"用最快的编码器 + 如实告知"。</para>
-    /// <para>另一个要点是 Auto 必须在此【先解析成具体 kind】再交给下游协商（审查 P1-1）：
+    /// Auto 挑选：按 NVENC → QSV → libaom → SVT-AV1 → avifenc 的顺序，取第一个
+    /// **色度与位深都能原样满足**的可用后端；没有满足者才按原顺序兜底。
+    /// <para>2026-12-06 用户口径（高精度优先）：12/16-bit 请求不得落到上限 10-bit 的
+    /// NVENC；旧版“只按可用性、不按位深过滤”会让 12-bit 在协商阶段被钳成 10-bit。</para>
+    /// <para>Auto 必须在此【先解析成具体 kind】再交给下游协商（审查 P1-1）：
     /// 若拿着 Auto 去协商，会误用 libaom 的宽松能力表，导致实际降级却不提示。</para>
     /// </summary>
     static void Test_AvifCaps_PickAuto()
@@ -10705,6 +10909,7 @@ public static class CorePipelineTests
         static bool All(AvifEncoderKind _) => true;
         static bool None(AvifEncoderKind _) => false;
         static bool OnlyQsv(AvifEncoderKind k) => k == AvifEncoderKind.Qsv;
+        static bool OnlyNvenc(AvifEncoderKind k) => k == AvifEncoderKind.Nvenc;
         static bool OnlyLibAom(AvifEncoderKind k) => k == AvifEncoderKind.LibAom;
         static bool OnlySvt(AvifEncoderKind k) => k == AvifEncoderKind.SvtAv1;
         static bool SvtAndLibAom(AvifEncoderKind k) => k is AvifEncoderKind.SvtAv1 or AvifEncoderKind.LibAom;
@@ -10721,9 +10926,20 @@ public static class CorePipelineTests
             AvifEncoderCapabilities.PickAuto(All, "444", 10) == AvifEncoderKind.LibAom);
         Assert("PickAuto: 422 → libaom（NVENC 无 4:2:2 AV1 管线，QSV 输入是 NV12）",
             AvifEncoderCapabilities.PickAuto(All, "422", 8) == AvifEncoderKind.LibAom);
-        // 位深【不】参与过滤：场景（HDR/SDR）未知时按请求值过滤会拿错口径，仍由 NegotiateBitDepth 钳。
-        Assert("PickAuto: 位深不过滤 —— 420/12 仍给 NVENC（随后由协商钳到其上限）",
-            AvifEncoderCapabilities.PickAuto(All, "420", 12) == AvifEncoderKind.Nvenc);
+        // 2026-12-06 用户口径：高精度优先。请求 12/16-bit 时第一轮不选只能到 10-bit 的硬件，
+        // 否则管线只能事后把 12 协商成 10 —— “选了高精度、实际被降一档”。
+        Assert("PickAuto: 420/12 → libaom（高精度优先，不再选上限 10 的 NVENC）",
+            AvifEncoderCapabilities.PickAuto(All, "420", 12) == AvifEncoderKind.LibAom);
+        Assert("PickAuto: 420/16 → libaom（16 目标按 avifenc 的 12 上限过滤）",
+            AvifEncoderCapabilities.PickAuto(All, "420", 16) == AvifEncoderKind.LibAom);
+        Assert("PickAuto: 只有 NVENC 可用时 420/12 → NVENC（无满足者才兜底，交由协商提示）",
+            AvifEncoderCapabilities.PickAuto(OnlyNvenc, "420", 12) == AvifEncoderKind.Nvenc);
+        Assert("ResolveForDepth: 显式 NVENC + 420/12 → libaom（先换后端，不把 12 钳成 10）",
+            AvifEncoderCapabilities.ResolveForDepth(AvifEncoderKind.Nvenc, All, "420", 12) == AvifEncoderKind.LibAom);
+        Assert("ResolveForDepth: 显式 NVENC + 420/10 → 仍 NVENC（10-bit 硬件直通不误伤）",
+            AvifEncoderCapabilities.ResolveForDepth(AvifEncoderKind.Nvenc, All, "420", 10) == AvifEncoderKind.Nvenc);
+        Assert("ResolveForDepth: 只有 NVENC 可用时 420/12 → 保留 NVENC（无更好的后端，交由协商提示）",
+            AvifEncoderCapabilities.ResolveForDepth(AvifEncoderKind.Nvenc, OnlyNvenc, "420", 12) == AvifEncoderKind.Nvenc);
         // SVT 实测只有 4:2:0/≤10-bit ⇒ 444 请求也不能给它（LibAom 排在它前面已足够，但两条都要钉住）。
         Assert("PickAuto: 444 不会落到 SVT（实测只有 4:2:0）",
             AvifEncoderCapabilities.PickAuto(SvtAndLibAom, "444", 10) == AvifEncoderKind.LibAom);
@@ -10780,7 +10996,57 @@ public static class CorePipelineTests
         Assert("--depth: 10-bit → --depth 10", NativeAvifEncoder.GetDepthArg(10) == "--depth 10");
         Assert("--depth: 11 归到 10", NativeAvifEncoder.GetDepthArg(11) == "--depth 10");
         Assert("--depth: 12-bit → --depth 12", NativeAvifEncoder.GetDepthArg(12) == "--depth 12");
-        Assert("--depth: 16-bit 钳到 12（avifenc 上限）", NativeAvifEncoder.GetDepthArg(16) == "--depth 12");
+        Assert("--depth: 16-bit → --depth 12,4（AVIF 1.2 Sample Transform）", NativeAvifEncoder.GetDepthArg(16) == "--depth 12,4");
+        Assert("--depth: 16-bit 显式 8+8 → --depth 8,8（8-bit 基础主图）",
+            NativeAvifEncoder.GetDepthArg(16, Avif16BitRecipe.Depth8Plus8) == "--depth 8,8");
+        Assert("--depth: 8+8 recipe 不影响 12-bit（不是 16 时忽略 recipe）",
+            NativeAvifEncoder.GetDepthArg(12, Avif16BitRecipe.Depth8Plus8) == "--depth 12");
+        Assert("recipe: 默认/旧写法归一（12+4、12,4、空、未知都回落 12+4）",
+            Avif16BitRecipePolicy.Normalize(null) == "12+4"
+            && Avif16BitRecipePolicy.Normalize("12,4") == "12+4"
+            && Avif16BitRecipePolicy.Normalize("8,8") == "8+8"
+            && Avif16BitRecipePolicy.Normalize("bogus") == "12+4");
+        Assert("recipe: 枚举 → Tag 往返",
+            Avif16BitRecipe.Depth12Plus4.ToTag() == "12+4"
+            && Avif16BitRecipe.Depth8Plus8.ToTag() == "8+8");
+    }
+
+    /// <summary>
+    /// AVIF 16-bit recipe 的持久化 → 管线 → 编码器三段必须真接线：
+    /// 只在 XAML 多一个下拉、设置里多一个字段而管线不读，正是本仓最熟悉的"看起来生效"。
+    /// </summary>
+    static void Test_Avif16BitRecipe_Wiring()
+    {
+        var srvPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Services", "SettingsService.cs"));
+        var pipePath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "Services", "CapturePipelineService.cs"));
+        var fmtPath = FindRepoFile(Path.Combine("src", "TrueToneCap.Core", "Encoding", "FormatEncoders.cs"));
+        var uiPath = FindRepoFile(Path.Combine("src", "TrueToneCap.App", "MainWindow.xaml"));
+        if (srvPath is null || pipePath is null || fmtPath is null || uiPath is null)
+        {
+            Skip("AVIF 16-bit recipe 接线", "未找到 SettingsService / CapturePipelineService / FormatEncoders / MainWindow.xaml");
+            return;
+        }
+
+        var srv = ReadSourceNormalized(srvPath);
+        Assert("recipe: 设置归一调用存在", srv.Contains("Avif16BitRecipePolicy.Normalize"));
+        Assert("recipe: 设置白名单同时含 12+4 与 8+8",
+            srv.Contains("FitTag(s.Avif16BitRecipe") && srv.Contains("\"12+4\"") && srv.Contains("\"8+8\""));
+
+        var pipe = ReadSourceNormalized(pipePath);
+        Assert("recipe: 管线把设置写进 EncodingSettings",
+            pipe.Contains("Avif16BitRecipe = Avif16BitRecipePolicy.Parse"));
+
+        var fmt = ReadSourceNormalized(fmtPath);
+        Assert("recipe: 16-bit 编码调用把 s.Avif16BitRecipe 传给 avifenc",
+            fmt.Contains("recipe: s.Avif16BitRecipe"));
+
+        var ui = ReadSourceNormalized(uiPath);
+        Assert("recipe: UI 声明 12+4 主图 Profile 2，8+8 为 8-bit 基础主图",
+            ui.Contains("12+4（默认，12-bit 主图，Profile 2）")
+            && ui.Contains("8+8（8-bit 基础主图）")
+            && !ui.Contains("基础 Main"));
+        Assert("recipe: UI 写明 8+8 的 Profile 随色度映射",
+            ui.Contains("Profile 4:2:0=0 / 4:4:4=1 / 4:2:2=2"));
     }
 
     /// <summary>
@@ -10815,6 +11081,13 @@ public static class CorePipelineTests
         string between = text[iHdrFix..iNeg];
         Assert("管线: 协商按 settings.HdrOutput（而非入参 hdrOutput）区分 SDR/HDR 场景",
             between.Contains("settings.HdrOutput"));
+
+        // 显式低上限硬件必须在协商前被换成能满足请求位深的后端；否则 12 会被钳成 10。
+        int iDepthResolve = text.IndexOf("ResolveForDepth", StringComparison.Ordinal);
+        Assert("管线: 存在显式编码器的高精度位深改写调用", iDepthResolve >= 0);
+        if (iDepthResolve >= 0)
+            Assert("管线: 高精度位深改写必须晚于 HdrOutput 定稿、早于 NegotiateBitDepth",
+                iDepthResolve > iHdrFix && iDepthResolve < iNeg);
     }
 
     /// <summary>

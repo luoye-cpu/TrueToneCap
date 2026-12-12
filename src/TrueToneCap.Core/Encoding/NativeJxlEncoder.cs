@@ -170,28 +170,20 @@ public static class NativeJxlEncoder
         // 16-bit PNG 中转（8-bit 像素升采样到 16-bit，无损映射），cjxl 按输入声明位深编码，
         // 输出为 16-bit 容器（满足 ≥10bit 的要求）。8-bit 请求仍走 PPM（更快）。
         var use16Bit = bitDepth > 8;
-        var tmpPpm = Path.Combine(Path.GetTempPath(), $"ttc_jxl_{Guid.NewGuid():N}.{(use16Bit ? "png" : "ppm")}");
+        // ═══ 2026-12-06：输入不再落临时 PPM/PNG，直接走 cjxl stdin ═══
+        // 实测随包 cjxl v0.13.0 支持 `-` 输入；PPM 与 16-bit PNG 两种容器走 stdin
+        // 与文件输入的产物 SHA256 逐字节一致（见 UsabilityTests 的 stdin parity）。
+        // 16-bit 仍需先在内存里做成 PNG，但不再写 %TEMP%、不再有一份用完即删的整帧文件。
+        // ═══ 2026-09-17 修复：旧的内联实现把 R 写到了 offset 0、B 写到 offset 4 ═══
+        // 而 ManagedPngEncoder.Encode16 约定的是 **B16 G16 R16 A16 大端**
+        // ⇒ 10/12-bit JXL 输出的 R/B 通道被互换。JXL 默认位深正是 10
+        // （AppSettingsData.BitDepthJpegXl = 10），即默认路径一直在产出红蓝颠倒的文件。
+        // 现改用 FormatHelper.Bgra8ToBgra16BE（与 HDR 路径的 Rgba16ToBgra16Bytes 同源）。
+        var bgra16 = use16Bit ? FormatHelper.Bgra8ToBgra16BE(bgra) : null;
         string? tmpIcc = null;
 
         try
         {
-            if (use16Bit)
-            {
-                // ═══ 2026-09-17 修复：旧的内联实现把 R 写到了 offset 0、B 写到 offset 4 ═══
-                // 而 ManagedPngEncoder.Encode16 约定的是 **B16 G16 R16 A16 大端**
-                // ⇒ 10/12-bit JXL 输出的 R/B 通道被互换。JXL 默认位深正是 10
-                // （AppSettingsData.BitDepthJpegXl = 10），即默认路径一直在产出红蓝颠倒的文件。
-                // 现改用 FormatHelper.Bgra8ToBgra16BE（与 HDR 路径的 Rgba16ToBgra16Bytes 同源）。
-                var bgra16 = FormatHelper.Bgra8ToBgra16BE(bgra);
-                // fastest: true —— 这是用完即删的中转文件，SmallestSize 在 4K 上要多花数秒
-                ManagedPngEncoder.Encode16(bgra16, w, h, tmpPpm, fastest: true);
-            }
-            else
-            {
-                // 写入临时 PPM 文件
-                WriteBgraToPpm(bgra, w, h, tmpPpm);
-            }
-
             var exePath = GetExePath();
 
             // ═══ 2026-08-09 修复: clamp butteraugli distance 到 cjxl 合法范围 [0,25] ═══
@@ -237,13 +229,14 @@ public static class NativeJxlEncoder
             var effortArg = CompressionEffortMap.JxlEffort(effort);
 
             // ═══ 2026-11-08: P0 Security Fix - Sanitize file paths ═══
-            var safeTmpPpm = Core.Security.PathSanitizer.SanitizeForEncoding(tmpPpm);
+            var safePath = Core.Security.PathSanitizer.SanitizeForEncoding(path);
             
             var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = $"-d {clampedDist:F4} -e {effortArg}{bitsArg} {colorArg}{WithSpace(BuildResamplingArg(chroma))} \"{safeTmpPpm}\" \"{path}\"".Trim(),
+                Arguments = $"-d {clampedDist:F4} -e {effortArg}{bitsArg} {colorArg}{WithSpace(BuildResamplingArg(chroma))} - \"{safePath}\"".Trim(),
                 UseShellExecute = false,
+                RedirectStandardInput = true,
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
                 CreateNoWindow = true
@@ -257,18 +250,32 @@ public static class NativeJxlEncoder
             {
                 using var proc = System.Diagnostics.Process.Start(psi);
                 if (proc is null) throw new InvalidOperationException("无法启动 cjxl");
-                var (exitCode, _, stderr) = NativeProcess.DrainAndFinish(proc, 60_000, "cjxl");
+                try
+                {
+                    // PPM / 16-bit PNG 直接写进 cjxl stdin；不再有输入临时文件。
+                    if (use16Bit)
+                        ManagedPngEncoder.Encode16(bgra16!, w, h, proc.StandardInput.BaseStream, fastest: true);
+                    else
+                        WriteBgraToPpm(bgra, w, h, proc.StandardInput.BaseStream);
+                    proc.StandardInput.Close();
 
-                // Length==0 是原 TryEncode 的"编码输出为空"校验，删了它 0 字节产物会变成"保存成功"
-                if (exitCode != 0 || !File.Exists(path) || new FileInfo(path).Length == 0)
-                    throw new InvalidOperationException($"[JXL] cjxl 编码失败 (exit={exitCode}) {stderr.Trim()}");
+                    var (exitCode, _, stderr) = NativeProcess.DrainAndFinish(proc, 60_000, "cjxl");
+
+                    // Length==0 是原 TryEncode 的"编码输出为空"校验，删了它 0 字节产物会变成"保存成功"
+                    if (exitCode != 0 || !File.Exists(path) || new FileInfo(path).Length == 0)
+                        throw new InvalidOperationException($"[JXL] cjxl 编码失败 (exit={exitCode}) {stderr.Trim()}");
+                }
+                catch
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw;
+                }
             });
             if (!result.Success)
                 throw new InvalidOperationException($"[JXL] cjxl 编码失败: {result.Error?.Message}");
         }
         finally
         {
-            try { File.Delete(tmpPpm); } catch { }
             if (tmpIcc is not null) try { File.Delete(tmpIcc); } catch { }
         }
     }
@@ -299,17 +306,11 @@ public static class NativeJxlEncoder
         if (bitDepth is not (10 or 12 or 16))
             throw new ArgumentOutOfRangeException(nameof(bitDepth), $"[JXL] Encode16Bgra16 仅支持 10/12/16-bit，收到 {bitDepth}。");
 
-        // 16-bit PNG 中转文件（同 Encode 的 use16Bit 路径）
-        var tmpPng = Path.Combine(Path.GetTempPath(), $"ttc_jxl16_{Guid.NewGuid():N}.png");
+        // 2026-12-06：16-bit PNG 在内存里编好后直接写 cjxl stdin，不再落 %TEMP% 中转文件。
         string? tmpIcc = null;
 
         try
         {
-            // 输入即 Encode16 约定的 B16 G16 R16 A16 大端布局，直接落盘，不做任何转换。
-            // bitDepth 传给 Encode16 → sBIT 写实际位深（10→10, 12→12），IHDR 恒 16。
-            // fastest: true —— 用完即删的中转文件（同 Encode 既有注释）。
-            ManagedPngEncoder.Encode16(bgra16BigEndian, w, h, tmpPng, bitDepth: bitDepth, fastest: true);
-
             var exePath = GetExePath();
 
             // ═══ 照抄 Encode：clamp butteraugli distance 到 cjxl 合法范围 [0,25] ═══
@@ -332,14 +333,14 @@ public static class NativeJxlEncoder
             // 无 -b 参数（cjxl v0.11.2 不支持，位深由输入格式决定 —— 见 Encode 同段注释）
 
             // ═══ 2026-11-08: P0 Security Fix - Sanitize file paths ═══
-            var safeTmpPng = Core.Security.PathSanitizer.SanitizeForEncoding(tmpPng);
             var safePath = Core.Security.PathSanitizer.SanitizeForEncoding(path);
             
             var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = $"-d {clampedDist:F4} -e {CompressionEffortMap.JxlEffort(effort)} {colorArg}{WithSpace(BuildResamplingArg(chroma))} \"{safeTmpPng}\" \"{safePath}\"".Trim(),
+                Arguments = $"-d {clampedDist:F4} -e {CompressionEffortMap.JxlEffort(effort)} {colorArg}{WithSpace(BuildResamplingArg(chroma))} - \"{safePath}\"".Trim(),
                 UseShellExecute = false,
+                RedirectStandardInput = true,
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
                 CreateNoWindow = true
@@ -352,18 +353,31 @@ public static class NativeJxlEncoder
             {
                 using var proc = System.Diagnostics.Process.Start(psi);
                 if (proc is null) throw new InvalidOperationException("无法启动 cjxl");
-                var (exitCode, _, stderr) = NativeProcess.DrainAndFinish(proc, 60_000, "cjxl");
+                try
+                {
+                    // 输入即 Encode16 约定的 B16 G16 R16 A16 大端布局，直接写管道。
+                    // bitDepth 传给 Encode16 → sBIT 写实际位深（10→10, 12→12），IHDR 恒 16。
+                    ManagedPngEncoder.Encode16(bgra16BigEndian, w, h, proc.StandardInput.BaseStream,
+                        bitDepth: bitDepth, fastest: true);
+                    proc.StandardInput.Close();
 
-                // Length==0 是原 TryEncode 的"编码输出为空"校验，删了它 0 字节产物会变成"保存成功"
-                if (exitCode != 0 || !File.Exists(path) || new FileInfo(path).Length == 0)
-                    throw new InvalidOperationException($"[JXL] cjxl 编码失败 (exit={exitCode}) {stderr.Trim()}");
+                    var (exitCode, _, stderr) = NativeProcess.DrainAndFinish(proc, 60_000, "cjxl");
+
+                    // Length==0 是原 TryEncode 的"编码输出为空"校验，删了它 0 字节产物会变成"保存成功"
+                    if (exitCode != 0 || !File.Exists(path) || new FileInfo(path).Length == 0)
+                        throw new InvalidOperationException($"[JXL] cjxl 编码失败 (exit={exitCode}) {stderr.Trim()}");
+                }
+                catch
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw;
+                }
             });
             if (!result.Success)
                 throw new InvalidOperationException($"[JXL] cjxl 编码失败: {result.Error?.Message}");
         }
         finally
         {
-            try { File.Delete(tmpPng); } catch { }
             if (tmpIcc is not null) try { File.Delete(tmpIcc); } catch { }
         }
     }
@@ -389,21 +403,27 @@ public static class NativeJxlEncoder
         float distance = 1.0f, byte[]? iccProfile = null, float intensityTarget = 10000f,
         string colorSpaceTag = "BT2020", string? chroma = null,
         CompressionEffort effort = CompressionEffort.Balanced)
+        => EncodeHdrBgra16(FormatHelper.Rgba16ToBgra16Bytes(rgba16, w, h), w, h, path,
+            distance, iccProfile, intensityTarget, colorSpaceTag, chroma, effort);
+
+    /// <summary>与 <see cref="EncodeHdr(ushort[], int, int, string, float, byte[]?, float, string, string?, CompressionEffort)"/> 同一条编码，
+    /// 但输入已经是 <b>BGRA16 大端</b>（每像素 8 字节，B/G/R/A 顺序）。
+    /// <para>2026-12-05：给 <c>FormatHelper.HdrToPq16BgraBytes</c> 的融合输出用，省掉
+    /// “PQ RGBA16 → 再转 BGRA16”的第二趟全帧读写。</para></summary>
+    public static void EncodeHdrBgra16(byte[] bgra16, int w, int h, string path,
+        float distance = 1.0f, byte[]? iccProfile = null, float intensityTarget = 10000f,
+        string colorSpaceTag = "BT2020", string? chroma = null,
+        CompressionEffort effort = CompressionEffort.Balanced)
     {
         if (!IsAvailable)
             throw new InvalidOperationException("[JXL] cjxl.exe 不可用，请将 cjxl.exe 放入 native/ 目录或系统 PATH。");
 
-        // HDR 需要 16-bit 精度，用 16-bit PNG 中间文件（RGBA16 → BGRA16 大端）。
+        // HDR 需要 16-bit 精度，用 16-bit PNG（内存中生成，直接走 cjxl stdin）。
         // 不使用 PFM：PFM 浮点容器会被 cjxl 当作线性光，导致 PQ 双重编码回归。
-        var tmpPng = Path.Combine(Path.GetTempPath(), $"ttc_jxl_hdr_{Guid.NewGuid():N}.png");
         string? tmpIcc = null;
 
         try
         {
-            var bgra16 = FormatHelper.Rgba16ToBgra16Bytes(rgba16, w, h);
-            // 中转文件用完即删，压缩率不影响产物；与 AVIF 的两条 16-bit 中转一致走最快档
-            ManagedPngEncoder.Encode16(bgra16, w, h, tmpPng, fastest: true);
-
             var exePath = GetExePath();
 
             // ═══ 2026-08-09: clamp distance 到 cjxl 合法范围 [0,25] (同 Encode) ═══
@@ -427,14 +447,14 @@ public static class NativeJxlEncoder
             string colorArg = iccArg.Length > 0 ? iccArg : "-x color_space=Rec2100PQ";
 
             // ═══ 2026-11-08: P0 Security Fix - Sanitize file paths ═══
-            var safeTmpPng = Core.Security.PathSanitizer.SanitizeForEncoding(tmpPng);
             var safePath = Core.Security.PathSanitizer.SanitizeForEncoding(path);
             
             var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = $"-d {clampedDist:F4} -e {CompressionEffortMap.JxlEffort(effort)} {colorArg} --intensity_target={intensityTarget:F0}{WithSpace(BuildResamplingArg(chroma))} \"{safeTmpPng}\" \"{safePath}\"".Trim(),
+                Arguments = $"-d {clampedDist:F4} -e {CompressionEffortMap.JxlEffort(effort)} {colorArg} --intensity_target={intensityTarget:F0}{WithSpace(BuildResamplingArg(chroma))} - \"{safePath}\"".Trim(),
                 UseShellExecute = false,
+                RedirectStandardInput = true,
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
                 CreateNoWindow = true
@@ -448,18 +468,29 @@ public static class NativeJxlEncoder
             {
                 using var proc = System.Diagnostics.Process.Start(psi);
                 if (proc is null) throw new InvalidOperationException("无法启动 cjxl");
-                var (exitCode, _, stderr) = NativeProcess.DrainAndFinish(proc, 60_000, "cjxl(HDR)");
+                try
+                {
+                    // 16-bit PNG 字节直接写 cjxl stdin；不再生成 %TEMP% 中转 PNG。
+                    ManagedPngEncoder.Encode16(bgra16, w, h, proc.StandardInput.BaseStream, fastest: true);
+                    proc.StandardInput.Close();
 
-                // Length==0 是原 TryEncode 的"编码输出为空"校验，删了它 0 字节产物会变成"保存成功"
-                if (exitCode != 0 || !File.Exists(path) || new FileInfo(path).Length == 0)
-                    throw new InvalidOperationException($"[JXL] cjxl HDR 编码失败 (exit={exitCode}) {stderr.Trim()}");
+                    var (exitCode, _, stderr) = NativeProcess.DrainAndFinish(proc, 60_000, "cjxl(HDR)");
+
+                    // Length==0 是原 TryEncode 的"编码输出为空"校验，删了它 0 字节产物会变成"保存成功"
+                    if (exitCode != 0 || !File.Exists(path) || new FileInfo(path).Length == 0)
+                        throw new InvalidOperationException($"[JXL] cjxl HDR 编码失败 (exit={exitCode}) {stderr.Trim()}");
+                }
+                catch
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw;
+                }
             });
             if (!result.Success)
                 throw new InvalidOperationException($"[JXL] cjxl HDR 编码失败: {result.Error?.Message}");
         }
         finally
         {
-            try { File.Delete(tmpPng); } catch { }
             if (tmpIcc is not null) try { File.Delete(tmpIcc); } catch { }
         }
     }
@@ -471,10 +502,15 @@ public static class NativeJxlEncoder
     /// <summary>BGRA8 → PPM (用于 SDR cjxl 输入)。</summary>
     private static void WriteBgraToPpm(byte[] bgra, int w, int h, string path)
     {
-        // 逐字节 WriteByte 在 4K 上是 2490 万次调用；按行组一个 RGB 缓冲一次写出。
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+        WriteBgraToPpm(bgra, w, h, fs);
+    }
+
+    private static void WriteBgraToPpm(byte[] bgra, int w, int h, Stream output)
+    {
+        // 逐字节 WriteByte 在 4K 上是 2490 万次调用；按行组一个 RGB 缓冲一次写出。
         var header = System.Text.Encoding.ASCII.GetBytes($"P6\n{w} {h}\n255\n");
-        fs.Write(header, 0, header.Length);
+        output.Write(header, 0, header.Length);
 
         var row = new byte[w * 3];
         for (int y = 0; y < h; y++)
@@ -488,7 +524,7 @@ public static class NativeJxlEncoder
                 row[dst++] = bgra[src];     // B
                 src += 4;
             }
-            fs.Write(row, 0, row.Length);
+            output.Write(row, 0, row.Length);
         }
     }
 }

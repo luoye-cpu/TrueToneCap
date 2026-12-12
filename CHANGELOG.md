@@ -16,8 +16,31 @@
 ---
 
 
-## [未发布]
+## [0.3.22] — 2026-12-12：LLM 多协议与模型拉取、AVIF 16-bit 双 recipe、性能与资源档位
 
+- **LLM 接入协议与模型发现**：翻译/视觉 LLM 新增 API 类型（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini generateContent）。端点可填 Base URL、`/v1` 或完整请求地址，切换供应商时自动带对应协议；支持从上游 `/models` 自动拉取模型列表并回填下拉，失败时保留手填模型与静态预设，不静默改写配置。老配置按端点主机推断协议，Anthropic/Gemini 的旧兼容地址仍按 OpenAI Chat 处理；本机 `http://127.0.0.1:7777/v1` 实测返回 16 个模型。
+- **AVIF 16-bit 双 recipe**：AVIF 16-bit 仍走 AVIF 1.2 Sample Transform，但新增独立「16-bit 扩展」下拉。默认 `12+4`（12-bit 主图 + 4-bit 残差；主图 AV1 Profile 2），可选 `8+8`（8-bit 主图 + 8-bit 残差；主图 Profile 随色度：4:2:0=Main/0、4:4:4=High/1、4:2:2=Professional/2；旧 8-bit 解码器兼容）。输入始终是 16-bit PNG，两个 recipe 都不降低源精度；位深选 16 时才显示该行，增益图档仍按 12-bit 上限收口。
+- **捕获链按需取帧**：静默截图不再为 JPEG/JXL/PNG/WebP/TIFF 白取 4K GPU 快照（约 33MB CopyResource），只在 AVIF 8-bit SDR 直通时取；SDR 整帧回读延后到 HDR 未成帧时，HDR 成功则直接跳过（4K 约省 19ms + 33MB 缓冲）。`TTC_NO_FLOAT16=1` 兜底实测 4K 文件正常落盘，端到端 353ms。
+- **HDR PQ 一趟完成**：PNG/AVIF/JXL/TIFF 的 HDR 出口把 scRGB→色域矩阵→PQ→BGRA16 大端打包合进同一趟，去掉 4K 下 63MB `ushort[]` 中转与一次全帧读；峰值码值在同趟统计。新增 17×9/300×200 逐字节 parity 测试，覆盖 10/12/16-bit 与 sRGB/BT2020/AdobeRGB，全部与旧两趟一致。
+- **JPEG-LI 转换并行**：4K 的 BGRA→RGB24 按行并行（≥65536 像素启用），小图仍单线程；输出逐字节不变，不改 JPEG-LI 的 distance/XYB/色度参数。
+- **CPU/DRAM 策略**：移除启动即 `High`，改为状态机（托盘隐藏 `BelowNormal`、可见空闲 `Normal`、捕获 `AboveNormal`、后台编码 `Normal`，深度计数防嵌套恢复错）；编码从“队列上限 4”改为真正串行（单路已多核），队列上限按档位 2/4。
+- **三档资源设置**：设置页新增“资源占用”，省内存 / 均衡（默认）/ 高性能分别映射 OCR 空闲卸载 2/30/30 分钟、WGC 空闲回收 5/20/60 秒、无感编码队列 2/4/4；省内存档托盘隐藏且空闲时 `EmptyWorkingSet`，只压 Working Set，不动 Private/Commit。高性能档启动预热主屏 SDR 会话（实测会话启动 81ms，首拍少一次建会话等待）。
+- **JXL 输入临时文件清零**：`cjxl` 的 8-bit PPM、10/12/16-bit PNG、HDR PQ PNG 三条输入全部改走 stdin（`-`），不再在 `%TEMP%` 生成 `ttc_jxl*` 中转图；仅保留少数 ICC 声明场景必需的 `ttc_icc_*.icc`，且成功/失败都在 `finally` 删除。64×64 16-bit PNG 文件输入与 stdin 输入产物 SHA256 一致；1920×1080 16-bit PNG 的路径/流入口 SHA256 也一致；4K 8-bit / 10-bit / HDR 实拍后 `%TEMP%\ttc_jxl*` 计数均为 0。
+- **AVIF SDR GPU 快照按需回读**：静默拍不再预先 `CopyResource` 整屏 BGRA8；`CaptureResult.GpuTexture` 改为首次读取才回读。HDR 已成帧（走 CPU 色调映射）或本次需要色域矩阵（管线会弃用纹理）时完全不取，4K 省约 33MB 显存与一次整屏拷贝；SDR 源且不搬色时仍可走 AVIF NVENC 直通。4K AVIF SDR/HDR 屏实拍 2295ms、日志只出现“惰性登记”而无“纹理获取”，`%TEMP%\ttc_*` 前后均为 0。
+- **惰性快照同帧校验**：捕获结果记录 SDR 像素的 `SdrFrameTick`；惰性纹理在 `_gpuLock` 内校验纹理 tick，画面在捕获返回后推进就直接放弃 GPU 走 CPU，避免“新纹理配旧像素”的静默错图。NVENC 与 CPU 后端可能产生不同文件字节，但输入帧、位深、质量参数不变。
+- **JPEG-LI 并行转换判据**：新增反射测试直接打 640×360 的 BGRA→RGB24 私有转换，并行结果与串行公式逐字节一致；只覆盖转换，不改变最终编码参数。
+- **临时文件审计**：逐项核对 JPEG-LI、WebP、AVIF gain-map、动画帧、剪贴板、语言包下载等临时文件，均在 `finally` 或延迟任务中清理；补上 AVIF 硬件探测异常路径漏删的 `ttc_avif_probe_*.avif`。未新增跨进程临时目录清理器（删除工作区外文件需用户授权）。
+- **16-bit 高精度输入编码器审计**：PNG / TIFF / JPEG XL 的 16-bit SDR/HDR 路径把 16-bit BGRA 直接交给最终编码器；AVIF 软件路新增 **16-bit 选项**，按 AVIF 1.2 的 Sample Transform 默认以 `--depth 12,4` 编码（2026-12-11 起另有 `8,8` 兼容档；12-bit 主码流 + 4-bit 隐藏差值，容器派生层 `pixi=16`），SDR/HDR 的 Auto16 都走 16-bit PNG stdin + LibAom；NVENC 仍 ≤10-bit、QSV 8-bit，显式 NVENC/QSV/SVT + 16 由管线换到 LibAom 并留痕，不再被静默压成 10/12。普通解码器与 `ffprobe` 只显示 12-bit 主图，需支持 Sample Transform 的解码器才能还原 16-bit，这是 AVIF 1.2 的格式边界，不是降精度。16-bit 只适用于“传统 HDR（PQ）”档；增益图（tmap）底图仍是单码流，上限 12-bit，选 16 时下拉回 12 并留日志。4K 实测 PNG `rgba64be`、TIFF `rgba64le`、JXL `rgb48le`、AVIF16 HDR/SDR `yuv420p12le` 且容器含 `sato` 与派生 `pixi(16,16,16)`，显式 NVENC16 也得到同结构产物，均解码 exit=0。JPEG-LI / WebP / JPEG 增益图按格式本身仍是 8-bit，不做假 16-bit 入口。
+- **AVIF 位深启动回显修复**：SDR 阶段先刷新时，Auto 的实测上限（NVENC 10-bit）曾把 12 隐藏并写入 `_settings.BitDepthAvif=10`，HDR 打开后控件显示 12、字段仍是 10。现在 Auto 的 SDR 位深按能力表上限 16 放行，显式硬件请求 12/16 也保留可见并由管线换到能覆盖请求位深的后端；启动后 `field=16 / selected=16`，按热键时 `AVIF 输入请求: 编码器=Auto 位深=16`，编码设置落到 `位深=16 / LibAom`。
+- **验证**：Release 构建 0 警告 / 0 错误；全量 8 套件 **3133 通过 / 0 失败 / 1 跳过**（单元 2356、色彩 291、编码 23、服务 4、OCR 78、QR 47、格式 52、可用性 282）。4K HDR JPEG gain-map 静默拍 747ms、产物 1,978,256B；省内存档托盘工作集 331MB→1MB、Private 376MB 不变；高性能档首拍 663ms，均衡档同条件 971ms（单次 A/B，含会话预热差异）。
+- **版本坐标**：`Directory.Build.props` 三行、`Package.appxmanifest` 的 `Identity/@Version`、README 徽章统一为 `0.3.22` / `0.3.22.0`。
+- **广色域 SDR 编码链融合**：BT2020/DisplayP3/DCI_P3/AdobeRGB 的 8-bit SDR 出口把色域矩阵、色调映射、gamma 合进同一趟遍历，不再分配 4K 下 126.6 MiB 的中转 `float[]`。同进程 4K BT2020 A/B 中位 83.6→33.4ms；4K/600×260 × sRGB/BT2020/DisplayP3 六组输入与旧路径 SHA256 逐字节一致、max|Δ|=0。不改任何编码参数。
+- **选区覆盖层关闭移出编码关键路径**：按下保存后不再同步 `DestroyWindow`，改为 `ShowWindowAsync(SW_HIDE)` 异步隐藏，真正销毁留到窗口作用域结束。同步销毁实测 14.7ms（P95 46.0ms），同步隐藏也要 10～22ms；异步隐藏调用本身 0.013ms，隐藏消息 1～2ms 落地。选区 `Close()` 中位 16.1→1.65ms，应用侧“抬起→编码启动”40.4→24.7ms（P95 124.2→58.6ms）。不增加常驻显存，不改任何像素/编码参数。
+- **O2 验证**：HDR 选区真机连续保存 10/10 成功，产物可解码且热态 9 张 SHA256 一致；取消后覆盖层隐藏、进程存活、无产物，取消后可再次触发保存；单元 2300 通过 / 0 失败 / 1 跳过，色彩 291 通过 / 0 失败，主 App 构建 0 警告 / 0 错误。
+- **保存腿跳过未消费的 SDR 区域回读**：选区保存且 HDR 区域可用、无标注层时，导出只吃 HDR，原先仍会无条件回读整块 SDR 区域。现在按同一判据跳过该回读，`clip_sdr` 中位 4.17→0.02ms；应用侧“抬起→编码启动”同机观察 24.7→17.0ms（热态 P95 约 20.9ms）。标注保存、HDR 回读失败退回 SDR、复制/识字/翻译/贴图等出口照旧读 SDR，HDR 像素/ICC/decision/编码参数均未改。
+- **保存腿 SDR 跳过验证**：HDR 选区真机连续保存 10/10 成功，600×260 产物可解码，日志不再出现“选区 SDR 回读”；取消后覆盖层隐藏、进程存活、无产物，取消后可再次触发保存；单元 2300 通过 / 0 失败 / 1 跳过，色彩 291 通过 / 0 失败，主 App 与 patchlab 构建 0 警告 / 0 错误。
+- **保存编码在回读工作线程启动**：选区保存且 HDR 区域可用、无标注层时，HDR 回读完成后不再等 UI 续体，直接用动作时刻的 UI 快照在工作线程启动同一条 HDR 编码；UI 只在整个分支结束后等编码收尾。`action→pipeline entry` 同机 A/B 20.5→14.3ms（P95 34.8→28.3ms）。标注保存、SDR 退回、复制/识字/翻译/贴图等出口仍走原路径，像素/ICC/decision/编码参数未改。
+- **保存编码后台启动验证**：HDR 选区真机连续保存 10/10 成功，10 张 6256B 产物 SHA256 全部为 `4610085A…`，与 O7 同内容产物一致；取消后覆盖层隐藏、进程存活、无产物，取消后可再次触发保存；单元 2300 通过 / 0 失败 / 1 跳过，色彩 291 通过 / 0 失败，主 App 构建 0 警告 / 0 错误。
 - **开机自启动改为后台静默**：MSIX `startupTask` 拉起时不再弹出主窗口。此前只识别 `--autostart` 命令行参数，而系统 startupTask 激活不会附带该参数，导致打包形态被当成普通启动并执行 `window.Activate()`；现在同时读取 `AppLifecycle` 的 `ExtendedActivationKind.StartupTask`，两路统一走“只创建窗口、不激活，托盘图标注册成功后隐藏到托盘”。同时移除 `startupTask` 扩展上的 `Executable` / `EntryPoint` —— WinUI 3 会因这两个 UWP 时代属性在登录时拉起却不进 `OnLaunched`（microsoft-ui-xaml#8236）。
 - **验证**：Release 构建 0 警告 / 0 错误；全量 8 套件 **3033 断言通过 / 0 失败**（新增 9 条静默启动判据）。
 

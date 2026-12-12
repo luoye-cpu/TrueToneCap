@@ -289,7 +289,6 @@ public sealed class AnimationRecorder : IDisposable
             int encoded = 0;
             string? degradation = null;   // 非空 = 产物已偏离"正常动图"，完成事件要带给 UI
             var tmpDir = Path.Combine(Path.GetTempPath(), $"ttc_anim_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tmpDir);
 
             // ═══ 色彩声明源（2026-11-02 D 流第 5 步）═══
             // 像素已由 PreparePixelsWithIcc 烘焙到决定的目标色域 ⇒ 声明也必须从同一次决定导出。
@@ -324,6 +323,7 @@ public sealed class AnimationRecorder : IDisposable
 
             try
             {
+                Directory.CreateDirectory(tmpDir);
                 // 写入临时 PNG 帧序列（每个帧先经过 ICC 色彩管理）
                 for (int i = 0; i < _encodedFrames.Count; i++)
                 {

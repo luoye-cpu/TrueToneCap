@@ -53,24 +53,31 @@ Write-Host "包: $msix"
 Write-Host ("大小: {0:N1} MB" -f ((Get-Item $msix).Length / 1MB))
 Write-Host ""
 
-# ── 找 makeappx（优先 NuGet 缓存里的，其次 Windows SDK）──
-$makeappx = $null
+# ── 找 makeappx（NuGet 缓存优先，其次 Windows SDK）──
+# 2026-12-12：NuGet BuildTools 里的 makeappx 在部分机器上启动即 0xC0000135（缺依赖），
+# 不能只看文件存在就选中；逐个跑 /?，只接受真正能启动的那一个。
+function Test-MakeAppx([string]$Exe) {
+    & $Exe /? *> $null
+    # makeappx /? 在正常机器上返回 0 或 1（帮助页走 stderr）；缺依赖时是 0xC0000135（-1073741515）。
+    return ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 1)
+}
+
+$makeappxCandidates = @()
 $nugetCand = Get-ChildItem "$env:USERPROFILE\.nuget\packages\microsoft.windows.sdk.buildtools" -Directory -ErrorAction SilentlyContinue |
              Sort-Object Name -Descending |
              ForEach-Object { Get-ChildItem $_.FullName -Recurse -Filter "makeappx.exe" -ErrorAction SilentlyContinue |
-                              Where-Object { $_.FullName -match "\\x64\\" } } |
-             Select-Object -First 1
-if ($nugetCand) { $makeappx = $nugetCand.FullName }
-if (-not $makeappx) {
-    $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-    if (Test-Path $kits) {
-        $makeappx = Get-ChildItem $kits -Directory | Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
-                    Sort-Object { [version]$_.Name } -Descending |
-                    ForEach-Object { Join-Path $_.FullName "x64\makeappx.exe" } |
-                    Where-Object { Test-Path $_ } | Select-Object -First 1
-    }
+                              Where-Object { $_.FullName -match "\\x64\\" } }
+if ($nugetCand) { $makeappxCandidates += $nugetCand.FullName }
+$kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+if (Test-Path $kits) {
+    $sdkCand = Get-ChildItem $kits -Directory | Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+               Sort-Object { [version]$_.Name } -Descending |
+               ForEach-Object { Join-Path $_.FullName "x64\makeappx.exe" } |
+               Where-Object { Test-Path $_ }
+    if ($sdkCand) { $makeappxCandidates += $sdkCand }
 }
-if (-not $makeappx) { Write-Host "❌ 找不到 makeappx.exe（需 Windows SDK 或 SDK.BuildTools 包）" -ForegroundColor Red; exit 1 }
+$makeappx = $makeappxCandidates | Where-Object { Test-MakeAppx $_ } | Select-Object -First 1
+if (-not $makeappx) { Write-Host "❌ 找不到可启动的 makeappx.exe（需 Windows SDK 或 SDK.BuildTools 包）" -ForegroundColor Red; exit 1 }
 Write-Host "makeappx: $makeappx"
 
 # ── 解包 ──

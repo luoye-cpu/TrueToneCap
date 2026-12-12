@@ -64,8 +64,16 @@ public sealed partial class MainWindow : Window
     private readonly List<Task> _pendingEncodeTasks = [];
     private readonly object _pendingLock = new();
     /// <summary>无感截图的后台编码队列上限。每个 4K HDR CaptureResult 约 126MB 私有像素，
-    /// 慢格式（JXL 等）编码未完成时连按热键会同时压住多份；不设上限会变成“每按一次多一份”。</summary>
-    private const int MaxPendingEncodeTasks = 4;
+    /// 慢格式（JXL 等）编码未完成时连按热键会同时压住多份；不设上限会变成“每按一次多一份”。
+    /// 2026-12-05：改成可按资源档位调整（省内存 2，均衡/高性能 4），默认 4 与既有行为一致。</summary>
+    private static int s_maxPendingEncodeTasks = 4;
+    private static int MaxPendingEncodeTasks =>
+        Math.Clamp(System.Threading.Volatile.Read(ref s_maxPendingEncodeTasks), 1, 8);
+    public static void SetMaxPendingEncodeTasks(int value)
+        => System.Threading.Volatile.Write(ref s_maxPendingEncodeTasks, Math.Clamp(value, 1, 8));
+    /// <summary>省内存档：托盘隐藏且真正空闲时，在 GC 后把工作集页移到 standby。
+    /// 只影响 Working Set，不减少 Private/Commit；仅托盘态启用，避免用户回到窗口时缺页。</summary>
+    private static bool s_trimWorkingSetOnTrayIdle;
     private void TrackPendingTask(Task task)
     {
         lock (_pendingLock) _pendingEncodeTasks.Add(task);
@@ -131,6 +139,10 @@ public sealed partial class MainWindow : Window
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetLastInputInfo(ref LastInputInfo plii);
 
+    [LibraryImport("psapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EmptyWorkingSet(nint hProcess);
+
     private void ScheduleIdleHeapReturn()
     {
         if (Interlocked.CompareExchange(ref _heapReturnScheduled, 1, 0) != 0) return;
@@ -147,9 +159,19 @@ public sealed partial class MainWindow : Window
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true);
                 long after = GC.GetTotalMemory(forceFullCollection: false);
                 using var self = System.Diagnostics.Process.GetCurrentProcess();
+                long wsBefore = self.WorkingSet64;
+                bool trimmed = false;
+                if (s_trimWorkingSetOnTrayIdle && ProcessTuningService.IsTrayHidden)
+                {
+                    // 只在托盘隐藏态做：用户看不到窗口，下次恢复最多付一次软缺页；
+                    // 可见主窗不 trim，避免切回来时整窗缺页。
+                    trimmed = EmptyWorkingSet(self.Handle);
+                }
+                self.Refresh();
                 LogService.Info("内存",
                     $"空闲期归还堆段：托管堆 {before / MB}MB → {after / MB}MB；"
-                    + $"私有 {self.PrivateMemorySize64 / MB}MB 工作集 {self.WorkingSet64 / MB}MB");
+                    + $"私有 {self.PrivateMemorySize64 / MB}MB 工作集 {wsBefore / MB}MB → {self.WorkingSet64 / MB}MB"
+                    + (s_trimWorkingSetOnTrayIdle ? $"，工作集收缩={(trimmed ? "已执行" : "跳过/失败")}" : ""));
             }
             catch (Exception ex)
             {
@@ -241,13 +263,13 @@ public sealed partial class MainWindow : Window
             SupportsHdr: true, SupportsWideGamut: true, IccEmbeddable: true,
             // ═══ 2026-09-18 更新：位深与色度的实际能力取决于所选编码器，提示必须说清边界 ═══
             // · 色度：软件 420/422/444；硬件（NVENC / QSV）AV1 仅 420。
-            // · 位深：软件 ≤12-bit（avifenc --depth）；NVENC ≤10-bit（真 10-bit 输入）；
-            //   QSV 8-bit（NV12 输入）。HDR 恒 10-bit。
+            // · 位深：软件 ≤16-bit（8/10/12 用 avifenc --depth，16 用 AVIF 1.2 的 12+4 扩展）；
+            //   NVENC ≤10-bit（真 10-bit 输入）；QSV 8-bit（NV12 输入）。HDR 至少 10-bit。
             // · 真精度：>8-bit 只在「源为 Float16 + 编码器支持真 10-bit 输入」时保留源精度，
             //   否则是容器级升位深（交接 §4.3）。
             // 2026-11-03：HDR 有两种承载（默认 PQ 容器；可切"增益图档"=SDR 底图 + tmap/ISO 21496-1）。
             // 这句必须说明"默认哪档"——默认变了就是所有老用户产物变了，这类改动不能悄悄发生。
-            Hint: "✅ 支持 HDR（默认传统 PQ，可切换为增益图档）与广色域；NVENC 硬件加速仅 4:2:0，软件可 4:4:4 与 12-bit。位深与色度按所选编码器生效。"),
+            Hint: "✅ 支持 HDR（默认传统 PQ，可切换为增益图档）与广色域；NVENC 硬件加速仅 4:2:0，软件可 4:4:4、12-bit 与 16-bit（12+4 扩展）。位深与色度按所选编码器生效。"),
         [OutputFormat.WebP] = new(OutputFormat.WebP,
             SupportsHdr: false, SupportsWideGamut: true, IccEmbeddable: true,
             Hint: "⚠ 仅 8-bit，容器没有 HDR 通道；默认目标 Rec.709，显式选 Rec.2020 才输出 Rec.2020。适合简单分享。"),
@@ -386,6 +408,10 @@ public sealed partial class MainWindow : Window
         // ═══ 2026-11-11 语言自动化："auto"（新默认）= 跟随系统，见 ResolveUiLanguage ═══
         LocaleManager.SetLanguage(ResolveUiLanguage(_settings.Language));
 
+        // 已在 LLM/视觉模式时静默拉一次上游模型列表；语言已就位，状态文案不会停在中文。
+        if (_settings.TranslationMode is "LLM" or "Vision" && !string.IsNullOrWhiteSpace(_settings.LlmEndpoint))
+            _ = RefreshLlmModelsAsync(_settings.LlmModel);
+
         SetStatus(LocaleManager.CapabilityDetect);   // 原先直写中文，绕过了表里已有的一条
 
         _trayIcon = new TrayIconManager(this);
@@ -430,9 +456,8 @@ public sealed partial class MainWindow : Window
         });
 
         // ── WGC/GPU 管线已由 AppServices.Initialize() 在 App 启动时完成 ──
-        // 仅在 UI 线程预热 WGC 会话池（WGC 需要 STA 消息泵才能收到帧）
-        if (_wgcService is not null)
-            DispatcherQueue.TryEnqueue(() => _wgcService.WarmupSessions());
+        // 预热由 ApplyResourceMode 按档位触发：只有高性能档在 UI 线程建主屏 SDR 会话；
+        // 均衡/省内存保持懒启动，不白占 33MB + 会话对象。
 
         // ── 注册 Toast 通知 ──
         // 与「开机自启动一致性检查」「日志页订阅」一起推迟到首帧之后（2026-10-30 阶段 2）：
@@ -1026,20 +1051,22 @@ public sealed partial class MainWindow : Window
                     _settings.ChromaAvif = chromaTag;   // 选项已消失 ⇒ 必须同步，否则被兜底成 420/444
             }
 
-            // ── ③ 位深：HDR 恒 10；SDR 按能力 ──
+            // ── ③ 位深：HDR 下限 10、上限按编码器；SDR 按能力 ──
             if (BdAvifCbo is not null)
             {
                 BdAvifCbo.IsEnabled = true;
                 var (depthChanged, depthTag) = SetItemsVisible(BdAvifCbo, item =>
-                    DepthSupported(kind, int.TryParse(item.Tag as string, out var bd) ? bd : 8, hdr));
+                    DepthSupported(kind, int.TryParse(item.Tag as string, out var bd) ? bd : 8, hdr),
+                    preferHighest: true);
                 if (depthChanged && int.TryParse(depthTag, out var nbd))
                     _settings.BitDepthAvif = nbd;
             }
+            UpdateAvif16BitRecipeVisibility();
 
             // ── ④ 提示：说明当前实际可用的组合 ──
             if (AvifCodecHintTxt is null) return;
             string chromas = string.Join(" / ", new[] { "420", "422", "444" }.Where(c => ChromaSupported(kind, c)));
-            string depths = string.Join(" / ", new[] { 8, 10, 12 }
+            string depths = string.Join(" / ", new[] { 8, 10, 12, 16 }
                 .Where(d => DepthSupported(kind, d, hdr)).Select(d => $"{d}-bit"));
 
             // ═══ 2026-09-18 修正：位深"是不是真的"取决于两件事，缺一不可 ═══
@@ -1115,6 +1142,18 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
+    /// 16-bit recipe 行只跟随 AVIF 位深 16 显示；其余位深或增益图档（16 已被隐藏）
+    /// 一律收起，避免用户看到"选 12-bit 却有 16-bit 配方"的错位。
+    /// </summary>
+    private void UpdateAvif16BitRecipeVisibility()
+    {
+        if (Avif16BitRecipeGrid is null) return;
+        bool is16 = (BdAvifCbo?.SelectedItem as ComboBoxItem)?.Tag is string tag
+            && int.TryParse(tag, out var depth) && depth >= 16;
+        Avif16BitRecipeGrid.Visibility = is16 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>
     /// 该色度是否被当前编码器支持。
     /// <para>【实测优先】：<see cref="AvifEncoderProbe"/> 真编码过并解析了产物 av1C 时，
     /// 以实测结果为准（静态表只是"文档说它能"，实测才是"它真产出了"）。
@@ -1168,27 +1207,58 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// 该位深在当前场景（HDR / SDR）下是否【真的会产出】。实测优先，未实测回落静态能力表。
     /// </summary>
-    private static bool DepthSupported(AvifEncoderKind kind, int bitDepth, bool hdr)
+    private bool DepthSupported(AvifEncoderKind kind, int bitDepth, bool hdr)
     {
         var m = AvifEncoderProbe.Get(kind);
+        // AVIF 增益图档的底图仍是单码流（tmap 容器不接 12+4 派生项）⇒ 上限 12-bit。
+        // 这里必须按当前承载方式收口：否则 16 的选项会留着，管线只能把底图钳回 12（静默降精度）。
+        if (bitDepth >= 16 && hdr && string.Equals(_settings.AvifHdrMode, "GainMap", StringComparison.Ordinal))
+            return false;
+        // 软件 16-bit 走 AVIF 1.2 的 12+4 Sample Transform：主码流仍是 12-bit，
+        // 但 avifenc 的容器/解码结果是 16-bit；实测探针只读 av1C 主码流，不能拿
+        // 它的 12-bit 上限把 16 隐藏掉。硬件编码器没有这条扩展。
+        if (bitDepth is >= 13 and <= 16 && kind is AvifEncoderKind.LibAom or AvifEncoderKind.Avifenc)
+            return true;
+        bool direct;
         if (hdr)
         {
+            // Auto 的实测项通常来自 NVENC（10-bit），不能拿它把 Auto 的 12-bit 隐藏掉：
+            // Auto 在请求 12 时由 PickAuto 改投 libaom。否则 HDR + Auto 会被 UI 先钳成
+            // 10-bit，用户根本没有机会让高精度源进软件编码器。
+            if (kind == AvifEncoderKind.Auto)
+                return bitDepth >= AvifEncoderCapabilities.HdrBitDepth
+                    && bitDepth <= AvifEncoderCapabilities.SdrMaxBitDepth;
+
             // HDR：10-bit 是**下限**（PQ 的分层要求），上限按编码器 —— libaom 可选 12-bit，
-            // 硬件（NVENC / SVT）到 10。2026-09-25 前这里写成 `bitDepth == HdrBitDepth`，
-            // 于是能力表明明给 libaom 声明了 12，下拉里 12-bit 却永远被隐藏。
-            // 实测过则再要求：该编码器支持 HDR 路径，且上限取实测与表里的较小者。
+            // 硬件（NVENC / SVT）到 10。实测过则再要求：该编码器支持 HDR 路径，且上限取实测与表里的较小者。
             int ceil = AvifEncoderCapabilities.HdrBitDepthFor(kind);
-            if (m.Measured)
-                return m.HdrPath
-                    && bitDepth >= AvifEncoderCapabilities.HdrBitDepth
-                    && bitDepth <= Math.Max(AvifEncoderCapabilities.HdrBitDepth,
-                                            Math.Min(ceil, m.MaxBitDepth));
-            return bitDepth >= AvifEncoderCapabilities.HdrBitDepth && bitDepth <= ceil;
+            direct = m.Measured
+                ? m.HdrPath && bitDepth >= AvifEncoderCapabilities.HdrBitDepth
+                    && bitDepth <= Math.Max(AvifEncoderCapabilities.HdrBitDepth, Math.Min(ceil, m.MaxBitDepth))
+                : bitDepth >= AvifEncoderCapabilities.HdrBitDepth && bitDepth <= ceil;
         }
-        // SDR：实测值优先；否则按能力表（libaom 12、svt/avifenc/NVENC 10、QSV 8）
-        if (m.Measured) return bitDepth <= m.MaxBitDepth;
-        if (kind == AvifEncoderKind.Auto) return bitDepth <= AvifEncoderCapabilities.SdrMaxBitDepth;
-        return bitDepth <= AvifEncoderCapabilities.SdrBitDepthFor(kind);
+        else
+        {
+            // SDR：Auto 的可用位深取能力表上限（12），不能被 NVENC 实测的 10 挡住；
+            // 其余编码器实测值优先；否则按能力表（libaom 12、svt/avifenc/NVENC 10、QSV 8）
+            if (kind == AvifEncoderKind.Auto) return bitDepth <= AvifEncoderCapabilities.SdrMaxBitDepth;
+            direct = m.Measured
+                ? bitDepth <= m.MaxBitDepth
+                : bitDepth <= AvifEncoderCapabilities.SdrBitDepthFor(kind);
+        }
+        if (direct) return true;
+
+        // 显式硬件 + 超出其上限（例如 NVENC + 12）：UI 不隐藏 12，交由管线在编码前
+        // ResolveForDepth 换到能覆盖请求位深的软件后端。否则下拉先把 12 改成 10，
+        // 用户看到的是“高精度”而快照字段已经是 10，正是本轮要消灭的静默降精度。
+        if (bitDepth <= AvifEncoderCapabilities.SdrMaxBitDepth
+            && kind is not (AvifEncoderKind.LibAom or AvifEncoderKind.Avifenc))
+        {
+            var replacement = AvifEncoderCapabilities.ResolveForDepth(
+                kind, AvifEncoderSelector.IsKindAvailable, "420", bitDepth);
+            return replacement != kind;
+        }
+        return false;
     }
 
     /// <summary>
@@ -1198,7 +1268,7 @@ public sealed partial class MainWindow : Window
     /// 这一 WinUI 未定义行为，也避免 SelectedItem 变 null 后被 SaveSettings 兜底成默认值。</para>
     /// </summary>
     /// <returns>(是否发生改选, 改选后的 Tag)；未改选时返回当前选中项的 Tag。</returns>
-    private static (bool Changed, string Tag) SetItemsVisible(ComboBox cbo, Func<ComboBoxItem, bool> isVisible)
+    private static (bool Changed, string Tag) SetItemsVisible(ComboBox cbo, Func<ComboBoxItem, bool> isVisible, bool preferHighest = false)
     {
         var visible = new List<bool>(cbo.Items.Count);
         ComboBoxItem? fallback = null;
@@ -1206,7 +1276,12 @@ public sealed partial class MainWindow : Window
         {
             bool v = isVisible(item);
             visible.Add(v);
-            if (v) fallback ??= item;      // 保持 XAML 声明顺序，取第一个可见项
+            if (v)
+            {
+                // 默认保持 XAML 声明顺序，取第一个可见项；位深下拉用 preferHighest：
+                // 上限 10-bit 的后端遇到 12-bit 选中项时，应落到 10 而不是第一个 8。
+                if (preferHighest || fallback is null) fallback = item;
+            }
         }
 
         var cur = cbo.SelectedItem as ComboBoxItem;
@@ -1266,6 +1341,15 @@ public sealed partial class MainWindow : Window
         var tag = (AvifHdrModeCbo.SelectedItem as ComboBoxItem)?.Tag as string ?? "Pq";
         AvifHdrModeHintTxt.Text = AvifHdrModeHintFor(tag);
         _settings.AvifHdrMode = tag;
+        // 增益图底图是单码流，最高 12-bit；从 PQ 的 16 切过来时把位深落到 12，
+        // 不能让控件保留一个已被隐藏的 16（显示与管线不一致就是静默降精度）。
+        if (tag == "GainMap" && _settings.BitDepthAvif > 12 && BdAvifCbo is not null)
+        {
+            _settings.BitDepthAvif = 12;
+            foreach (ComboBoxItem item in BdAvifCbo.Items)
+                if (item.Tag as string == "12") { item.IsSelected = true; break; }
+        }
+        UpdateAvif16BitRecipeVisibility();
         AppServices.Settings.SaveQuiet();
         // 承载方式换了 ⇒ "这一格式能不能 HDR、以什么形状 HDR" 的答案变了，色彩卡片必须跟着说真话
         RefreshColorMappingUi();
@@ -1791,6 +1875,17 @@ public sealed partial class MainWindow : Window
             // 真实源精度由紧随其后的"HDR/SDR 帧捕获成功"那行报，那才是事实。
             LogService.Info("SilentCapture", $"捕获配置: 格式={format} HDR输出={hdrOutput} 源精度=按显示器能力判定");
 
+            // ═══ 2026-12-05 W2/W3：静默拍只取真正会消费的 GPU 快照与 SDR 整帧 ═══
+            // GpuTexture 的唯一消费者是 AVIF 的 8-bit SDR 出口（NVENC 直通）；HDR AVIF 走
+            // CPU PQ，JPEG/JXL/PNG/WebP/TIFF 都不读它。每张非 AVIF 截图原先白付一次
+            // 4K BGRA8 分配 + CopyResource（约 33MB 显存）。
+            // SDR 整帧同理：HDR 成功后没人读，失败时才需要兜底 ⇒ 交给捕获侧延后回读。
+            // 2026-12-06：AVIF SDR 也改成惰性 —— HDR 成帧会走 Float16→SDR CPU 出口，
+            // 需要色域矩阵时管线也会弃用纹理；只有 SDR 源且不需要搬色才真的回读。
+            bool mayNeedGpuTexture = format == OutputFormat.AVIF && !hdrOutput;
+            bool wantGpuTexture = false;
+            LogService.Info("SilentCapture",
+                $"GPU 快照={(mayNeedGpuTexture ? "惰性（仅 AVIF SDR 且无需搬色时回读）" : "不取")}；SDR 整帧=延后到 HDR 未成帧时回读");
             var captureResult = await _wgcService.CaptureMonitorAsync(new WgcCaptureConfig
             {
                 // ═══ 2026-09-19（用户修正 §4.3 双路径策略）：源精度只由显示器能力决定 ═══
@@ -1806,7 +1901,10 @@ public sealed partial class MainWindow : Window
                 // 本方法把 captureResult 交给后台编码任务后立刻释放捕获锁（2026-08-25 模型），
                 // 而慢格式（JXL 24s）编码期间复用缓冲会被下一次捕获原地覆写 ⇒ 撕裂图被编码保存。
                 // 置位后帧像素走"每次新分配"，编码任务持有私有数组（该路径低频，分配代价可接受）。
-                WantPrivateFrame = true
+                WantPrivateFrame = true,
+                WantGpuTexture = wantGpuTexture,
+                LazyGpuTexture = mayNeedGpuTexture,
+                WantSdrPixels = false
             });
 
             // ═══ P0: 捕获降级给用户明确提示 ═══
@@ -1920,9 +2018,11 @@ public sealed partial class MainWindow : Window
                 var decision = DecisionFor(captureResult, colorSpaceTag, false, ui.Settings.AcmeDetected, format);
                 var settings = BuildEncodingSettings(format, false, meta, ui, decision);
                 settings.IccProfile ??= captureResult.IccProfile;
-                // 纹理直通与否交给管线按"这次要不要搬色"决定（见 EncodeAndSaveAsync 里那条判据）
+                // 纹理直通与否交给管线按"这次要不要搬色"决定（见 EncodeAndSaveAsync 里那条判据）；
+                // 需要搬色时不读取 GpuTexture，避免触发惰性整屏 CopyResource。
+                var gpuTexture = decision.NeedsMapping ? null : captureResult.GpuTexture;
                 path = await AppServices.Pipeline.EncodeAndSaveAsync(
-                    sdrPixels, fw, fh, settings, decision, CancellationToken.None, captureResult.GpuTexture);
+                    sdrPixels, fw, fh, settings, decision, CancellationToken.None, gpuTexture);
             }
 
             sw.Stop();
@@ -2505,10 +2605,11 @@ public sealed partial class MainWindow : Window
     /// 而 captureResult.GpuTexture 是整块桌面纹理, NVENC 按区域 w/h 编码会取纹理
     /// 左上角相同尺寸区域 → 内容错误。区域裁剪后纹理一律不可用, 走 CPU 像素路径。</summary>
     private async Task EncodeAndSaveHdrAsync(float[] hdrPixels, int w, int h,
-        byte[]? iccProfile = null, ColorDecision? regionDecision = null)
+        byte[]? iccProfile = null, ColorDecision? regionDecision = null,
+        EncodingUiState? uiSnapshot = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        LogService.Info("MainWindow", $"HDR 编码启动: {w}x{h} 格式={CurrentFormat()}");
+        LogService.Info("MainWindow", $"HDR 编码启动: {w}x{h} 格式={uiSnapshot?.Format.ToString() ?? CurrentFormat().ToString()}");
 
         // ═══ 2026-08-16 P2-6 修复: 等待旧操作完成 (替代 Cancel+Delay) ═══
         _captureCts?.Cancel();
@@ -2521,8 +2622,8 @@ public sealed partial class MainWindow : Window
         var ct = _captureCts.Token;
         try
         {
-            // UI 线程：采集快照（统一入口，避免散落的控件读取）
-            var ui = CaptureEncodingUiState();
+            // UI 线程：采集快照（统一入口，避免散落的控件读取）；后台快路径由调用方预采。
+            var ui = uiSnapshot ?? CaptureEncodingUiState();
             var format = ui.Format;
             var hdrOutput = ui.HdrEnabled;
             var colorSpaceTag = ui.ColorSpaceTag;
@@ -2916,46 +3017,79 @@ public sealed partial class MainWindow : Window
 
                     // 从 HDR 帧取选区：有 CPU 帧（非共享路）就裁；共享路只从冻结槽回读这一块（路线 B-3）。
                     // 回读必须排在这里、窗口 Dispose 之前 —— 窗口一关就把槽交还，下一帧就会覆写它。
+                    // 2026-12-05 O8：Save+HDR+无标注的格子，回读完成后直接在同一个工作线程启动 HDR 编码，
+                    // 不再等 UI 续体（实测 UI 续体可延迟 9～30ms，编码启动被它压在后面）。
+                    EncodingUiState? earlySaveUi = null;
+                    ColorDecision? earlySaveDecision = null;
+                    if (action == MainToolbarAction.Save && hdrDesktopPixels is null && sharedAttached
+                        && hdrWnd.AnnoManager.LayerCount == 0)
+                    {
+                        earlySaveUi = CaptureEncodingUiState();
+                        earlySaveDecision = ColorDecision.BuildForRegion(
+                            displays, rx, ry, rw, rh, earlySaveUi.ColorSpaceTag, earlySaveUi.HdrEnabled,
+                            earlySaveUi.Settings.AcmeDetected, earlySaveUi.Format);
+                    }
                     float[]? hdrRegion;
+                    Task? earlySaveTask = null;
                     if (hdrDesktopPixels is not null)
                         hdrRegion = ExtractHdrRegionFromDesktop(hdrDesktopPixels, hdrW, hdrH, vx, vy,
                             new RectInt32(rx, ry, rw, rh));
                     else if (sharedAttached)
                     {
-                        var swR = System.Diagnostics.Stopwatch.StartNew();
                         // ═══ 2026-11-11 性能审计 #2：回读外移到线程池 ═══
                         // 本续体在 UI 线程；同步回读（最长 500ms GPU 锁等待 + 4K 全屏 132MB float
                         // 转换）期间状态栏/托盘/热键全部冻结。此刻槽已冻结、窗口未关、_isCapturing
                         // 仍持有，在线程池执行语义不变；await 完续体回 UI 线程。
-                        hdrRegion = await Task.Run(() => wgc.ReadSharedRegion(pendingSharedMonitor, true, sharedHandle,
-                            rx - vx, ry - vy, rw, rh));
-                        if (hdrRegion is null)
-                            LogService.Warn("MainWindow",
-                                $"选区回读失败 ({rx - vx},{ry - vy} {rw}x{rh}) ⇒ 本次只能退回 SDR 像素", LogCategory.Capture);
-                        else
-                            LogService.Info("MainWindow",
-                                $"选区回读 {rw}x{rh}@{rx - vx},{ry - vy} {swR.ElapsedMilliseconds}ms", LogCategory.Capture);
+                        var hdrReadResult = await Task.Run(async () =>
+                        {
+                            var swR = System.Diagnostics.Stopwatch.StartNew();
+                            var region = wgc.ReadSharedRegion(pendingSharedMonitor, true, sharedHandle,
+                                rx - vx, ry - vy, rw, rh);
+                            if (region is null)
+                                LogService.Warn("MainWindow",
+                                    $"选区回读失败 ({rx - vx},{ry - vy} {rw}x{rh}) ⇒ 本次只能退回 SDR 像素", LogCategory.Capture);
+                            else
+                                LogService.Info("MainWindow",
+                                    $"选区回读 {rw}x{rh}@{rx - vx},{ry - vy} {swR.ElapsedMilliseconds}ms", LogCategory.Capture);
+                            // 只启动、不在此等待：编码继续在工作线程跑，UI 续体回来时不必再排一次队。
+                            Task? encode = null;
+                            if (region is not null && earlySaveUi is not null && earlySaveDecision is not null)
+                                encode = EncodeAndSaveHdrAsync(region, rw, rh, captureResult.IccProfile,
+                                    earlySaveDecision, earlySaveUi);
+                            return (region, encode);
+                        });
+                        hdrRegion = hdrReadResult.region;
+                        earlySaveTask = hdrReadResult.encode;
                     }
                     else
                         hdrRegion = null;
+                    bool hdrSavedInWorker = earlySaveTask is not null;
                     // SDR 腿同理：整帧在 CPU 里就裁；否则从 SDR 槽按矩形回读（槽与虚拟桌面同尺寸，
                     // 坐标减原点）。标注/复制/识字/翻译/贴图这些出口只吃这一份 —— 不许绕过它去拿别的像素。
+                    // 2026-12-05：Save + HDR 区域可用 + 无标注层时，保存腿直接走 HDR，SDR 这份根本没人读；
+                    // 不再为“可能用到”付一次 SDR 回读。其余动作/退回 SDR/有标注层时照旧读。
+                    bool needSdrRegion = action != MainToolbarAction.Save
+                        || hdrRegion is null
+                        || hdrWnd.AnnoManager.LayerCount > 0;
                     byte[]? sdrRegion = null;
-                    if (desktopPixels is not null)
-                        sdrRegion = ExtractRegionFromDesktop(desktopPixels, vw, vh, vx, vy,
-                            new RectInt32(rx, ry, rw, rh));
-                    else if (pendingSdrShared != 0)
+                    if (needSdrRegion)
                     {
-                        var swS = System.Diagnostics.Stopwatch.StartNew();
-                        // 2026-11-11 性能审计 #2：SDR 腿同样外移（与 float 腿同段、同理由）。
-                        sdrRegion = await Task.Run(() => wgc.ReadSharedRegionSdr(pendingSdrSharedMonitor, pendingSdrShared,
-                            rx - vx, ry - vy, rw, rh));
-                        if (sdrRegion is null)
-                            LogService.Warn("MainWindow",
-                                $"选区 SDR 回读失败 ({rx - vx},{ry - vy} {rw}x{rh}) ⇒ 标注/复制/识字这一路没有 SDR 源", LogCategory.Capture);
-                        else
-                            LogService.Info("MainWindow",
-                                $"选区 SDR 回读 {rw}x{rh}@{rx - vx},{ry - vy} {swS.ElapsedMilliseconds}ms", LogCategory.Capture);
+                        if (desktopPixels is not null)
+                            sdrRegion = ExtractRegionFromDesktop(desktopPixels, vw, vh, vx, vy,
+                                new RectInt32(rx, ry, rw, rh));
+                        else if (pendingSdrShared != 0)
+                        {
+                            var swS = System.Diagnostics.Stopwatch.StartNew();
+                            // 2026-11-11 性能审计 #2：SDR 腿同样外移（与 float 腿同段、同理由）。
+                            sdrRegion = await Task.Run(() => wgc.ReadSharedRegionSdr(pendingSdrSharedMonitor, pendingSdrShared,
+                                rx - vx, ry - vy, rw, rh));
+                            if (sdrRegion is null)
+                                LogService.Warn("MainWindow",
+                                    $"选区 SDR 回读失败 ({rx - vx},{ry - vy} {rw}x{rh}) ⇒ 标注/复制/识字这一路没有 SDR 源", LogCategory.Capture);
+                            else
+                                LogService.Info("MainWindow",
+                                    $"选区 SDR 回读 {rw}x{rh}@{rx - vx},{ry - vy} {swS.ElapsedMilliseconds}ms", LogCategory.Capture);
+                        }
                     }
 
                     // ═══ 2026-11-02（多屏同源 P0-3）：选区的色彩决定按【选区覆盖的屏】算 ═══
@@ -2965,8 +3099,8 @@ public sealed partial class MainWindow : Window
                     // 原先按光标屏建决定 ⇒ 副屏 SDR 内容被声明成 Rec.2020+PQ 假 HDR。
                     // ⚠ UI 快照必须在这里采：本方法从热键/UIA 触发起就没采过 ui（CaptureEncodingUiState
                     //   的既有调用点都在别的入口），而 BuildForRegion 要读用户下拉/HDR 开关/ACM。
-                    EncodingUiState regionUi = CaptureEncodingUiState();
-                    ColorDecision regionDecision = ColorDecision.BuildForRegion(
+                    EncodingUiState regionUi = earlySaveUi ?? CaptureEncodingUiState();
+                    ColorDecision regionDecision = earlySaveDecision ?? ColorDecision.BuildForRegion(
                         displays, rx, ry, rw, rh, regionUi.ColorSpaceTag, regionUi.HdrEnabled,
                         regionUi.Settings.AcmeDetected, regionUi.Format);
                     LogService.Info("MainWindow",
@@ -2976,6 +3110,9 @@ public sealed partial class MainWindow : Window
                     {
                         case MainToolbarAction.Save:
                             LogService.Info("MainWindow", "HDR 选区保存");
+                            // 2026-12-05 O8：回读工作线程已经用预采 UI 快照启动了同一条 HDR 编码，这里不再重入。
+                            if (hdrSavedInWorker)
+                                break;
                             // 2026-08-11 A方案: 窗口内联标注后, 有标注层时输出带标注的 SDR 图像
                             if (hdrWnd.AnnoManager.LayerCount == 0 && hdrRegion is not null)
                                 // ═══ 2026-08-16 P1-3: 选区像素不带桌面纹理 (区域≠纹理内容) ═══
@@ -3035,6 +3172,10 @@ public sealed partial class MainWindow : Window
                             else ReportEmptyRegion(hdrWnd, action, rw, rh);
                             break;
                     }
+
+                    // O8：保存编码已在回读工作线程启动；这里只等它结束，保证 finally 释放槽前编码已收尾。
+                    if (earlySaveTask is not null)
+                        await earlySaveTask;
 
                     if (MinimizeTrayChk.IsChecked == true
                         && action is MainToolbarAction.Save or MainToolbarAction.Copy)
@@ -3181,6 +3322,7 @@ public sealed partial class MainWindow : Window
         {
             UseCustomLlm = _settings.UseCustomLlm,
             ApiEndpoint = _settings.LlmEndpoint,
+            ApiType = _settings.LlmApiType,
             ApiKey = _settings.LlmApiKey,
             ModelName = _settings.LlmModel,
             SystemPrompt = _settings.LlmSystemPrompt,
@@ -3644,6 +3786,7 @@ public sealed partial class MainWindow : Window
             var tag = item.Tag as string ?? "";
             if (cb.Name == nameof(BdPngCbo)) _settings.BitDepthPng = int.TryParse(tag, out var v) ? v : 8;
             else if (cb.Name == nameof(BdAvifCbo)) _settings.BitDepthAvif = int.TryParse(tag, out var v) ? v : 10;
+            else if (cb.Name == nameof(Avif16BitRecipeCbo)) _settings.Avif16BitRecipe = Avif16BitRecipePolicy.Normalize(tag);
             else if (cb.Name == nameof(BdJpegXlCbo)) _settings.BitDepthJpegXl = int.TryParse(tag, out var v) ? v : 10;
             else if (cb.Name == nameof(BdTiffCbo)) _settings.BitDepthTiff = int.TryParse(tag, out var v) ? v : 8;
             // ═══ 2026-09-17 修复：必须写 ChromaAvif（管线读取的字段）═══
@@ -3676,6 +3819,7 @@ public sealed partial class MainWindow : Window
             // 2026-09-19：原 nameof(ChromaWebPCbo) 分支已删除 —— WebP 色度下拉撤掉了
             //   （有损 WebP 恒 4:2:0 由格式定义，cwebp 侧没有色度参数 ⇒ 选了也不生效）。
             else if (cb.Name == nameof(ArchiveModeCbo)) _settings.ArchiveMode = tag;
+            if (cb.Name == nameof(BdAvifCbo)) UpdateAvif16BitRecipeVisibility();
         }
         try { SaveSettingsQuiet(); } catch { }
     }

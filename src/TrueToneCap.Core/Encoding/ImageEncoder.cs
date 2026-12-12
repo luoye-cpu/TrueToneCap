@@ -39,7 +39,9 @@ public sealed class EncodingSettings
     /// <remarks>2026-11-04 用户口径：默认由 <c>Auto</c> 改为 <c>LibAom</c>。
     /// <para>理由是与默认色度 4:4:4 配套 —— <c>Auto</c> 会经 <c>PickAuto</c> 解析到硬件
     /// （NVENC/QSV 只支持 4:2:0、≤10-bit），用户选了 444 也会被能力协商静默降回 420。
-    /// 软件 avifenc(libaom) 支持 420/422/444 全色度与 ≤12-bit，是唯一能兑现 444 的路径。
+    /// 软件 avifenc(libaom) 支持 420/422/444 全色度与 ≤12-bit 单码流，16-bit 走
+    /// Sample Transform（12+4 默认 / 8+8 兼容档），
+    /// 是唯一能兑现 444 与 16-bit 的路径。
     /// 想用硬件加速仍可显式选，届时色度按其能力协商并给出提示（不是静默降级）。</para></remarks>
     public AvifEncoderKind AvifEncoderKind { get; set; } = AvifEncoderKind.LibAom;
     /// <summary>是否为 AVIF 文件添加 .png 后缀（兼容不支持 .avif 的软件）。</summary>
@@ -86,6 +88,15 @@ public sealed class EncodingSettings
     /// <see cref="AvifHdrMode.GainMap"/> 是新增档，复用 JPEG 增益图的像素阶段，容器换成 tmap/ISO 21496-1。</para>
     /// </summary>
     public AvifHdrMode AvifHdrMode { get; set; } = AvifHdrMode.Pq;
+
+    /// <summary>
+    /// AVIF 16-bit 的 Sample Transform recipe（只在 <see cref="OutputBitDepth"/> ≥ 16 时生效）。
+    /// <para>默认 <see cref="Avif16BitRecipe.Depth12Plus4"/>：12-bit 主图 + 4-bit 残差，
+    /// 普通解码器看到 12-bit，兼容预览质量最好；<see cref="Avif16BitRecipe.Depth8Plus8"/>
+    /// 是旧 8-bit 解码器的兼容档（8-bit 主图 + 8-bit 残差）。输入始终是 16-bit PNG，
+    /// 该属性只改 avifenc 的 <c>--depth</c> 组合，不降低源精度。</para>
+    /// </summary>
+    public Avif16BitRecipe Avif16BitRecipe { get; set; } = Avif16BitRecipe.Depth12Plus4;
 
     /// <summary>目标色域是用户<b>显式</b>选的，而不是"跟随显示器"自动解析出来的。
     /// <para>只有 JPEG GainMap 读它：Ultra HDR 的 base layer 默认走 sRGB/BT.709，

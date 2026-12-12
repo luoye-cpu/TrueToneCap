@@ -122,15 +122,28 @@
                                         <ComboBoxItem Tag="8">8-bit</ComboBoxItem>
                                         <ComboBoxItem Tag="10" IsSelected="True">10-bit</ComboBoxItem>
                                         <ComboBoxItem Tag="12">12-bit</ComboBoxItem>
+                                        <ComboBoxItem Tag="16">16-bit</ComboBoxItem>
+                                    </ComboBox>
+                                </Grid>
+                                <!-- 2026-12-11：16-bit 不是单码流，按 Sample Transform recipe 二选一。
+                                     12+4 = 12-bit 主图 + 4-bit 残差（默认；主图 AV1 Profile 2）。
+                                     8+8 = 8-bit 主图 + 8-bit 残差（主图 Profile 随色度：
+                                     4:2:0=Main/0、4:4:4=High/1、4:2:2=Professional/2）。
+                                     输入始终是 16-bit PNG；本行只在位深选 16 时显示。 -->
+                                <Grid x:Name="Avif16BitRecipeGrid" ColumnDefinitions="120,*" Visibility="Collapsed">
+                                    <TextBlock x:Name="Avif16BitRecipeLabelTxt" Text="16-bit 扩展" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="Avif16BitRecipeCbo" Grid.Column="1" SelectionChanged="OnPerFormatSelectionChanged">
+                                        <ComboBoxItem Tag="12+4" IsSelected="True">12+4（默认，12-bit 主图，Profile 2）</ComboBoxItem>
+                                        <ComboBoxItem Tag="8+8">8+8（8-bit 基础主图）</ComboBoxItem>
                                     </ComboBox>
                                 </Grid>
                                 <!-- ═══ 2026-09-18：位深按编码器实际能力生效，不支持的组合会被隐藏 ═══
-                                     软件 ≤12-bit（avifenc 的 depth 参数）／NVENC ≤10-bit（真 10-bit 输入）／QSV 8-bit；
-                                     HDR 下限 10-bit，上限仍按编码器（libaom 可到 12，2026-09-25）。
+                                     软件 8/10/12-bit 单码流，16-bit 走 AVIF 1.2 的 Sample Transform；
+                                     NVENC ≤10-bit（真 10-bit 输入）／QSV 8-bit；HDR 下限 10-bit。
                                      >8-bit 是否"真"取决于源：只有 Float16 采集
                                      且编码器支持真 10-bit 输入时才保留源精度，否则是容器级升位深。 -->
                                 <TextBlock FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="120,0,0,0" TextWrapping="Wrap"
-                                    Text="上限取决于编码器：软件 ≤12-bit，NVENC ≤10-bit，QSV 8-bit；HDR 至少 10-bit。8-bit 源恒输出 8-bit。"/>
+                                    Text="软件 ≤16-bit（16-bit 默认 12+4：12-bit 主图 Profile 2；8+8：8-bit 基础主图，Profile 4:2:0=0 / 4:4:4=1 / 4:2:2=2；需支持 Sample Transform 的解码器，旧解码器分别看到 12/8-bit 主图），NVENC ≤10-bit，QSV 8-bit；HDR 至少 10-bit。8-bit 源选高位深只做高位展开，不新增源精度。"/>
                                 <!-- 压缩强度（2026-10-07）：软件路改 avifenc 的 -s，硬件路改 NVENC 的 preset -->
                                 <Grid ColumnDefinitions="120,*"><TextBlock Text="压缩强度" VerticalAlignment="Center"/>
                                     <ComboBox x:Name="EffortAvifCbo" Grid.Column="1" SelectionChanged="OnPerFormatSelectionChanged">
@@ -632,12 +645,31 @@
                                         <ComboBoxItem Tag="Custom" IsSelected="True">自定义</ComboBoxItem>
                                     </ComboBox>
                                 </Grid>
-                                <Grid ColumnDefinitions="100,*"><TextBlock Text="API 端点" VerticalAlignment="Center"/><TextBox x:Name="LlmEndpointTxt" Grid.Column="1" PlaceholderText="https://api.deepseek.com"/></Grid>
-                                <Grid ColumnDefinitions="100,*"><TextBlock Text="API 密钥" VerticalAlignment="Center"/><TextBox x:Name="LlmApiKeyTxt" Grid.Column="1" PlaceholderText="sk-..."/></Grid>
-                                <Grid ColumnDefinitions="100,*"><TextBlock Text="模型" VerticalAlignment="Center"/>
+                                <Grid ColumnDefinitions="100,*"><TextBlock Text="API 类型" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="LlmApiTypeCbo" Grid.Column="1" SelectionChanged="OnLlmApiTypeChanged">
+                                        <!-- API 类型：OpenAI Chat 兼容面最广；Responses/Anthropic/Gemini 走各自原生协议。
+                                             改 Tag 必须同步 LlmApiProtocol.Normalize 与 LlmConfig.ApiType。 -->
+                                        <ComboBoxItem Tag="OpenAiChat" IsSelected="True">OpenAI Chat Completions（兼容）</ComboBoxItem>
+                                        <ComboBoxItem Tag="OpenAiResponses">OpenAI Responses</ComboBoxItem>
+                                        <ComboBoxItem Tag="Anthropic">Anthropic Messages</ComboBoxItem>
+                                        <ComboBoxItem Tag="Gemini">Gemini API</ComboBoxItem>
+                                    </ComboBox>
+                                </Grid>
+                                <Grid ColumnDefinitions="100,*"><TextBlock Text="API 端点" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="LlmEndpointTxt" Grid.Column="1"
+                                             PlaceholderText="https://api.openai.com/v1"
+                                             LostFocus="OnLlmEndpointLostFocus"/>
+                                </Grid>
+                                <TextBlock FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" TextWrapping="Wrap"
+                                           Text="可填 Base URL、/v1 或完整请求地址；Ollama 填 http://127.0.0.1:11434/v1，LM Studio / one-api 等兼容网关填其 OpenAI 兼容地址。"/>
+                                <Grid ColumnDefinitions="100,*"><TextBlock Text="API 密钥" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="LlmApiKeyTxt" Grid.Column="1" PlaceholderText="sk-..." LostFocus="OnLlmApiKeyLostFocus"/>
+                                </Grid>
+                                <Grid ColumnDefinitions="100,*,Auto"><TextBlock Text="模型" VerticalAlignment="Center"/>
                                     <ComboBox x:Name="LlmModelCbo" Grid.Column="1" SelectionChanged="OnLlmModelChanged">
                                         <!-- 2026-11-16 模型表：按平台当前公开模型整理；模型 ID 是请求里的 model 字段，
-                                            不是展示文案。旧模型名由 Core 的 LlmModelPolicy 在设置加载时迁移。 -->
+                                            不是展示文案。旧模型名由 Core 的 LlmModelPolicy 在设置加载时迁移。
+                                            2026-12-11：上游 /models 拉取成功后会动态替换本下拉；静态表保留为离线兜底。 -->
                                         <ComboBoxItem Tag="deepseek-flash">DeepSeek V4.1 Flash</ComboBoxItem>
                                         <ComboBoxItem Tag="deepseek-v4-pro">DeepSeek V4 Pro</ComboBoxItem>
                                         <ComboBoxItem Tag="glm-5.3-flash">GLM-5.3 Flash (智谱)</ComboBoxItem>
@@ -693,7 +725,12 @@
                                         <ComboBoxItem Tag="nemotron-3.5-lightning-free">Nemotron 3.5 Lightning（免费）</ComboBoxItem>
                                         <ComboBoxItem Tag="custom">自定义模型</ComboBoxItem>
                                     </ComboBox>
+                                    <Button x:Name="LlmFetchModelsBtn" Grid.Column="2" Content="拉取模型"
+                                            Margin="8,0,0,0" Click="OnFetchLlmModelsClick"/>
                                 </Grid>
+                                <TextBlock x:Name="LlmModelStatusTxt" FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                           TextWrapping="Wrap"/>
                                 <Grid ColumnDefinitions="100,*"><TextBlock Text="自定义模型" VerticalAlignment="Center"/><TextBox x:Name="LlmModelTxt" Grid.Column="1" PlaceholderText="deepseek-flash"/></Grid>
                                 <Grid ColumnDefinitions="100,*"><TextBlock Text="提示词" VerticalAlignment="Top" Margin="0,6,0,0"/><TextBox x:Name="LlmPromptTxt" Grid.Column="1" PlaceholderText="留空使用默认提示词；自定义只影响风格和术语" AcceptsReturn="True" Height="52" TextWrapping="Wrap"/></Grid>
                             </StackPanel>
@@ -815,6 +852,22 @@
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap"
                                            Margin="120,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Padding="16" CornerRadius="8" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                            <StackPanel Spacing="12">
+                                <TextBlock x:Name="ResourceTitle" Text="资源占用" FontSize="14" FontWeight="SemiBold"/>
+                                <Grid ColumnDefinitions="120,*">
+                                    <TextBlock x:Name="ResourceModeLabel" Text="档位" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="ResourceModeCbo" Grid.Column="1" SelectionChanged="OnResourceModeChanged">
+                                        <ComboBoxItem Tag="MemorySaver">省内存（8～16GB / 电池）</ComboBoxItem>
+                                        <ComboBoxItem Tag="Balanced" IsSelected="True">均衡（推荐）</ComboBoxItem>
+                                        <ComboBoxItem Tag="Performance">高性能（32GB+ / 频繁截图）</ComboBoxItem>
+                                    </ComboBox>
+                                </Grid>
+                                <TextBlock x:Name="ResourceModeHint" FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" TextWrapping="Wrap"
+                                           Text="只调缓存保留与回收，不改质量、色度、位深、分辨率或编码器参数。省内存：OCR 2 分钟卸载、WGC 5 秒回收、编码队列 2；均衡：30 分钟 / 20 秒 / 4；高性能：30 分钟 / 60 秒 / 4。"/>
                             </StackPanel>
                         </Border>
                         <Border Padding="16" CornerRadius="8" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
